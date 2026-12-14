@@ -41,7 +41,6 @@ class Tools:
     def search_vocab(self, query, kind="relation", top_k=5):
         if kind not in {"relation", "entity"} or not 1 <= top_k <= 10 or not query.strip():
             raise ValueError("Invalid vocabulary request")
-        self.grounder._remember_queries([query])
         self.grounder._rank_mentions(kind, [query], top_k)
         return list(self.grounder.ranks[kind][query][:top_k])
 

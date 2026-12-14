@@ -1,6 +1,7 @@
 """Shared local model paths, CGoT graph environment and run directories."""
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 from agent import Environment
@@ -82,10 +83,11 @@ def checkpoint(args, stage):
     return path
 
 
-def environment(name, index, device):
+def environment(name, index, device, *, use_verifier=True):
     tools = Tools(index, Grounder(index, E5, device=device), NAMES[name])
     compiler = DSLCompilerV2(EntitySpans(index.entity_names))
-    return Environment(compiler, tools, CronRefiner(index) if name == "cron" else None)
+    verifier = CronRefiner(index) if name == "cron" and use_verifier else None
+    return Environment(compiler, tools, verifier)
 
 
 def inputs(name, ckpt):
@@ -106,17 +108,30 @@ def tokenizer(path=QWEN):
     return tok
 
 
-def merged_model(ckpt, device):
-    """Construct a standard HF model, merging LoRA in FP32 before any RL updates."""
+def frozen_bf16(model):
+    """Cast weights once, preserving tied parameters and FP32 rotary-frequency buffers."""
+    import torch
+    frozen = {id(p): torch.nn.Parameter(p.detach().to(dtype=torch.bfloat16, copy=True), requires_grad=False)
+              for p in model.parameters()}
+    return deepcopy(model, frozen).eval()
+
+
+def merged_model(ckpt, device, *, inference=False):
+    """Merge adapters on CPU in FP32. Only the trainable policy needs FP32 on GPU."""
     import torch
     from transformers import AutoModelForCausalLM
     adapter = (ckpt / "adapter_config.json").is_file()
     base = QWEN if adapter else ckpt
-    model = AutoModelForCausalLM.from_pretrained(base, local_files_only=True, dtype=torch.float32,
+    dtype = torch.bfloat16 if inference else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(base, local_files_only=True, dtype=torch.float32 if adapter else dtype,
                                                 attn_implementation="sdpa")
     if adapter:
         from peft import PeftModel
         model = PeftModel.from_pretrained(model, ckpt, local_files_only=True).merge_and_unload(safe_merge=True)
     if any("lora_" in name for name, _ in model.named_parameters()):
         raise RuntimeError("Unmerged adapter")
-    return model.float().to(device).eval(), tokenizer(ckpt if (ckpt / "tokenizer.json").exists() else base)
+    if inference:
+        if adapter:
+            model = frozen_bf16(model)
+        model.requires_grad_(False)
+    return model.to(device).eval(), tokenizer(ckpt if (ckpt / "tokenizer.json").exists() else base)

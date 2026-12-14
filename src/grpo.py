@@ -4,7 +4,6 @@ import json
 import math
 import os
 from collections import Counter
-from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from metrics import Metrics, score
 from runtime import (
     checkpoint,
     environment,
+    frozen_bf16,
     gpu,
     inputs,
     merged_model,
@@ -111,14 +111,21 @@ def full_policy(model):
         if isinstance(m, torch.nn.Dropout):
             m.p = 0.
     model.eval()
-    reference = deepcopy(model).requires_grad_(False).eval()
     params = list(model.parameters())
     if not params or any(not p.requires_grad or p.dtype != torch.float32 for p in params):
         raise RuntimeError("The entire policy must train with FP32 master parameters")
-    if any(a.data_ptr() == b.data_ptr() for a, b in zip(params, reference.parameters())):
-        raise RuntimeError("Policy and KL reference share storage")
+    reference = frozen_bf16(model)
+    if any(p.requires_grad or p.dtype != torch.bfloat16 for p in reference.parameters()):
+        raise RuntimeError("The KL reference must be frozen in BF16")
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     return params, reference
+
+
+def matches_reference(params, reference):
+    """Compare actual inference weights. An FP32/BF16 rounding gap is not an update."""
+    import torch
+    ref = list(reference.parameters())
+    return len(params) == len(ref) and all(torch.equal(p.detach().bfloat16(), r) for p, r in zip(params, ref))
 
 
 def preflight(env, sampler, params, reference, train):
@@ -126,15 +133,23 @@ def preflight(env, sampler, params, reference, train):
     import torch
 
     from policy import amp, batches, logps, snapshot
+    if not matches_reference(params, reference):
+        raise RuntimeError("KL reference differs from the initial SFT policy cast to BF16")
     questions = [r["question"] for r in train[:3]]
     episodes = env.run(questions, lambda req: sampler.respond(req, False))
     probe = batches([(e, 1.) for e in episodes], sampler.pad, sampler.args.micro_batch, sampler.device)
     snapshot(sampler.model, reference, probe, sampler.args.temperature)
     sampler.model.train()
     norms = Counter()
+    max_logp_delta = 0.
     for rec in probe:
         b = rec.batch
-        torch.testing.assert_close(b.old, b.reference, rtol=1e-5, atol=1e-5)
+        # The FP32 master policy uses autocast. Its residual stream can differ
+        # from a native BF16 forward even with identical rounded weights.
+        delta = (b.old - b.reference)[b.response_mask.bool()]
+        if not torch.isfinite(delta).all():
+            raise FloatingPointError("Non-finite initial policy or reference log probability")
+        max_logp_delta = max(max_logp_delta, float(delta.abs().max()))
         sampler.model.zero_grad(set_to_none=True)
         with amp(sampler.device):
             values = logps(sampler.model, rec, sampler.args.temperature)
@@ -147,6 +162,7 @@ def preflight(env, sampler, params, reference, train):
     if not (norms["dsl"] > 0 and norms["action"] > 0):
         raise RuntimeError("No gradient for DSL or action tokens")
     return {"grad_norm_sums": norms, "trainable_parameters": sum(p.numel() for p in params),
+            "reference_dtype": str(next(reference.parameters()).dtype), "max_initial_logp_delta": max_logp_delta,
             "reference_trainable_parameters": sum(p.numel() for p in reference.parameters() if p.requires_grad)}
 
 
@@ -199,8 +215,8 @@ def train_loop(args, env, sampler, params, reference, train, dev, folder):
         if dist.is_initialized():
             dist.barrier()
     if args.rank == 0:
-        if not any(not torch.equal(p.detach(), ref) for p, ref in zip(params, reference.parameters())):
-            raise RuntimeError("Model did not change after optimization")
+        if matches_reference(params, reference):
+            raise RuntimeError("Policy did not change at BF16 inference precision after optimization")
         best = max(history, key=lambda r: (r["hits"], r["exact"]))
         save(folder / "best.json", {"dataset": args.dataset, **best, "updates": updates,
                                     "sft_hits": initial["overall"]["hits"],

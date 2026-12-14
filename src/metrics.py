@@ -62,11 +62,19 @@ def covers_query(graph, kind):
     live = set(op.get("group", []))
     if op.get("target"):
         live.add(op["target"])
-    for _ in graph["nodes"]:
-        for edge in graph["edges"]:
-            if edge["target"] in live:
-                live.add(edge["ref"])
-    return live == {node["id"] for node in graph["nodes"]}
+    # The solver prunes both endpoints of a time constraint. Direction matters
+    # when solving BEFORE/AFTER, but either endpoint can support the output.
+    neighbors = defaultdict(set)
+    for edge in graph["edges"]:
+        target, ref = edge["target"], edge["ref"]
+        neighbors[target].add(ref)
+        neighbors[ref].add(target)
+    pending = list(live)
+    while pending:
+        unseen = neighbors[pending.pop()] - live
+        live.update(unseen)
+        pending.extend(unseen)
+    return bool(live) and live == {node["id"] for node in graph["nodes"]}
 
 
 def score(result, sample, extra_cost=0.05):

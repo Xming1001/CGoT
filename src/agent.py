@@ -36,6 +36,10 @@ class Request:
     kind: str
     messages: list
     options: tuple = ()
+    slots: tuple = ()
+
+    def allowed_tokens(self, symbols):
+        return tuple(symbols[i] for i in self.slots) if self.slots else symbols[:len(self.options)]
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,7 @@ class Episode:
         return [{"index": start+i, "answer": a, "dates": dates(witnesses[a]),
                  "support": len(witnesses[a])} for i, a in enumerate(labels)]
 
-    def request(self, compiler):
+    def request(self, compiler, *, verifier_enabled=True):
         if self.need_compile:
             retry = bool(self.turns)
             feedback = None
@@ -127,10 +131,15 @@ class Episode:
             options.append(NEXT)
         if len(options) > len(SYMBOLS):
             raise ValueError("Action menu exceeds the tokenizer alphabet")
-        menu = "\n".join(f"{k}. {a}" for k, a in zip(SYMBOLS, options))
-        system = SYSTEM if self.dataset == DATASET else SYSTEM.replace("verify_graph() checks the question against the KG. ", "")
+        # Leave the verifier's letter unused in ablations. Renumbering promote()
+        # would change the other action logits even for an identical graph.
+        can_verify = self.dataset == DATASET and verifier_enabled
+        slots = tuple(i for i, action in enumerate(options) if can_verify or action != VERIFY)
+        menu = "\n".join(f"{SYMBOLS[i]}. {options[i]}" for i in slots)
+        system = SYSTEM if can_verify else SYSTEM.replace("verify_graph() checks the question against the KG. ", "")
         return Request("action", [{"role": "system", "content": system},
-                                  {"role": "user", "content": compact(info) + "\n" + menu}], tuple(options))
+                                  {"role": "user", "content": compact(info) + "\n" + menu}],
+                       tuple(options[i] for i in slots), slots)
 
     def apply(self, action, verifier):
         self.actions.append(action)
@@ -202,7 +211,7 @@ class Environment:
             active = [e for e in episodes if not e.done]
             if not active:
                 break
-            requests = [e.request(self.compiler) for e in active]
+            requests = [e.request(self.compiler, verifier_enabled=self.verifier is not None) for e in active]
             turns = respond(requests)
             if len(turns) != len(active):
                 raise ValueError("Incomplete policy response")

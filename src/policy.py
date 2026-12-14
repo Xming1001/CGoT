@@ -170,7 +170,7 @@ class Sampler:
                 batch = ids[pos:pos+size]
                 x, mask = left_pad([list(prompts[i]) for i in batch], self.pad, self.device)
                 if discrete:
-                    allowed = [self.symbols[:len(requests[i].options)] for i in batch]
+                    allowed = [requests[i].allowed_tokens(self.symbols) for i in batch]
                     logps = masked_logps(menu_logits(self.model, x, mask), allowed, self.args.temperature)
                     picks = (torch.multinomial(logps.exp(), 1).flatten() if training else logps.argmax(-1))
                     for i, choice, legal in zip(batch, picks.tolist(), allowed):

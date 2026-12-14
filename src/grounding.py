@@ -96,7 +96,6 @@ class Grounder:
         self.vectors = {}
         self.exact_matches = {}
         self.ranks = {domain: {} for domain in self.names}
-        self.queries = {}
         self.relation_aliases = {
             name: [relation_terms(label) for label in re.split(r"\bor\b", _normalized(name))]
             for name in self.names["relation"]
@@ -122,15 +121,8 @@ class Grounder:
                 pooled = (hidden * attention).sum(dim=1) / attention.sum(dim=1).clamp_min(1)
                 yield torch.nn.functional.normalize(pooled, p=2, dim=1)
 
-    def _remember_queries(self, mentions):
-        missing = sorted(set(mentions) - self.queries.keys())
-        offset = 0
-        for batch in self._encode_batches(missing, prefix="query"):
-            for mention, vector in zip(missing[offset:offset + len(batch)], batch):
-                self.queries[mention] = vector
-            offset += len(batch)
-
     def _rank_mentions(self, domain, mentions, k):
+        """Cache only candidate names. Query embeddings live for one E5 batch."""
         if not mentions:
             return
         names = self.names[domain]
@@ -139,14 +131,16 @@ class Grounder:
         ranks = self.ranks[domain]
         required = min(k, len(names))
         requested = min(max(10, k), len(names))
-        missing = sorted(mention for mention in mentions if len(ranks.get(mention, ())) < required)
+        missing = sorted(mention for mention in set(mentions) if len(ranks.get(mention, ())) < required)
+        if not missing:
+            return
         torch = self.torch
-        for offset in range(0, len(missing), self.batch_size):
-            batch = missing[offset:offset + self.batch_size]
+        offset = 0
+        for vectors in self._encode_batches(missing, prefix="query"):
+            batch = missing[offset:offset + len(vectors)]
+            offset += len(batch)
             with torch.inference_mode():
-                vectors = torch.stack([self.queries[mention] for mention in batch])
-                similarities = vectors @ self.vectors[domain].T
-                index_rows = similarities.topk(requested, dim=1).indices.tolist()
+                index_rows = (vectors @ self.vectors[domain].T).topk(requested, dim=1).indices.tolist()
             for mention, index_row in zip(batch, index_rows):
                 exact = self.exact_matches[domain].get(_normalized(mention), ())
                 priority = sorted(exact, key=lambda name: (name != mention, name))
@@ -183,7 +177,6 @@ class Grounder:
                         requests.append((node, field, domain, limit, mention))
                         mentions[domain].add(mention)
 
-        self._remember_queries(mentions["entity"] | mentions["relation"])
         self._rank_mentions("entity", mentions["entity"], entity_k)
         self._rank_mentions("relation", mentions["relation"], relation_k)
         for node, field, domain, k, mention in requests:
