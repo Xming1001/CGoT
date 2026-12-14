@@ -4,6 +4,8 @@ CGoT 用 Qwen3 生成时序查询程序，经过 DSL 解析、E5 实体与关系
 
 两条训练路线各自从同一基座出发。MultiTQ 和 CRON 分别训练 LoRA，合并各自的最佳 SFT 权重后做全参数 GRPO。ICEWS 使用 **CRON 的 GRPO 权重**做跨数据集测试。
 
+framework由Gemini生成
+
 ## 环境和模型
 
 从仓库根目录运行。建议在集群上新建 Python 3.11 环境并提前安装依赖。以下示例使用 [PyTorch 2.7.1 的 CUDA 12.8 构建](https://pytorch.org/get-started/previous-versions/)，需配合支持 B200 的驱动。
@@ -103,20 +105,6 @@ submit_cgot --dependency=afterok:"$cg" slurm/eval_icews.slurm --grpo-job "$cg"
 sbatch --partition=b200 slurm/grpo_cron.slurm --sft-job 12345 --steps 10 --save-every 10
 ```
 
-### CRON 核验工具消融
-
-用同一个已完成的 CRON GRPO 作业做两次全量评测。将 `12345` 替换为实际作业号。两次运行各有独立输出目录。
-
-```bash
-sbatch --partition=b200 slurm/eval_cron.slurm --grpo-job 12345
-sbatch --partition=b200 slurm/eval_cron.slurm --grpo-job 12345 --no-verifier
-```
-
-`--no-verifier` 只影响推理。它跳过 `CronRefiner` 的构造，从提示和合法动作中移除 `verify_graph()`，保持其他动作的字母不变。`metrics.json` 记录 `verifier_enabled`、`verifier_calls` 和 `model_dtype`。关闭时调用数应为 0。比较两次运行的 Hits@1、EM 和 F1 可以衡量推理阶段开放该工具的影响，模型训练时见过的核验示范仍然保留。
-
-单独以空候选列表调用 `CronRefiner.refine(question, [])`，在 8,344 道 CRON 测试题中有 4,334 道返回证据（51.9%）。这衡量的是工具覆盖率。模型是否调用工具、答案是否命中要分别统计。
-
-CRON 训练集的 681 条 `promote()` 监督中，196 条（28.8%）所在页面至少有两个候选，且可见候选的 `dates`、`support` 均相同。其中 140 条有多个可选的 `promote` 动作，41 条的目标是第一个可选位置。要检验位置偏置，可固定题目、图和证据，打乱候选顺序并同步重映射动作，再按候选内容比较选择。当前数据保留原顺序。
 
 ## 参数和产物
 
