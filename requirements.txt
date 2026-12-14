@@ -1,0 +1,5 @@
+# Install the CUDA build of torch separately (see README).
+transformers==4.56.1
+peft==0.17.1
+accelerate==1.10.1
+safetensors>=0.5.3
