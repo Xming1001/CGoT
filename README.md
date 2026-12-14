@@ -4,6 +4,10 @@ CGoT 用 Qwen3 生成时序查询程序，经过 DSL 解析、E5 实体与关系
 
 两条训练路线各自从同一基座出发。MultiTQ 和 CRON 分别训练 LoRA，合并各自的最佳 SFT 权重后做全参数 GRPO。ICEWS 使用 **CRON 的 GRPO 权重**做跨数据集测试。
 
+<p align="center">
+  <img src="./CGoT_framework_overview.svg" alt="CGoT Framework" width="100%">
+</p>
+
 framework由Gemini生成
 
 ## 环境和模型
