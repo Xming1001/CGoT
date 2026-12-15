@@ -12,7 +12,7 @@ from itertools import islice
 from pathlib import Path
 from statistics import mean
 
-from .datasets import RUNS, answer_list, paths, rows
+from .datasets import RUNS, official_test_ids, paths, rows
 from .reward import metrics, parse_answer, score
 from .prompts import STUDENT_PROMPTS
 from .rollout import LocalPolicy, common_args, inputs, load_model, rollout, prompt_variant
@@ -20,8 +20,8 @@ from .zero_leakage_audit import STAGE, verify_lock
 
 ABLATIONS = ("full", "sft-only", "no-timeline", "no-evolution", "no-reverse")
 TEST_MASKS = Path(os.environ.get("BILAYER_TEST_MASKS", RUNS / "tempr1_clean/test")).expanduser().resolve()
-# Total rows, scored rows, historical matches, distinct matching questions.
-TEST_SIZES = {"cron": (8344, 8146, 165, 149), "multitq": (54584, 54584, 1, 1)}
+# All rows, explicit nulls, historical matches, distinct matching questions.
+TEST_SIZES = {"cron": (8344, 198, 165, 149), "multitq": (54584, 0, 1, 1)}
 
 
 def _question_key(text):
@@ -31,6 +31,12 @@ def _question_key(text):
 
 def _id_digest(ids):
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+
+
+def _test_counts(ids, null_ids):
+    return {"raw": len(ids), "scored": len(ids), "unlabeled": 0,
+            "null_answers": len(null_ids), "scored_ids_sha256": _id_digest(ids),
+            "null_ids_sha256": _id_digest(null_ids)}
 
 
 def historical_manifest(dataset):
@@ -45,15 +51,11 @@ def historical_manifest(dataset):
         sources["rl_candidate"] = paths(dataset, "train")[1]
     seen = {name: {_question_key(r["question"]) for r in rows(path, "train")}
             for name, path in sources.items()}
-    excluded, test_ids, scored, shared = {}, set(), set(), set()
+    test_ids, null_ids = official_test_ids(official)
+    excluded, shared = {}, set()
     levels, reasons = Counter(), Counter()
     for row in rows(official, "test"):
         qid = str(row.get("quid", row.get("id")))
-        if qid == "None" or qid in test_ids:
-            raise ValueError("Official test requires distinct, non-null IDs")
-        test_ids.add(qid)
-        if answer_list(row):
-            scored.add(qid)
         key = _question_key(row["question"])
         hits = [name for name, keys in seen.items() if key in keys]
         if hits:
@@ -61,30 +63,47 @@ def historical_manifest(dataset):
             shared.add(key)
             levels[row.get("question_level", row.get("qlabel"))] += 1
             reasons["+".join(hits)] += 1
-    sizes = len(test_ids), len(scored), len(excluded), len(shared)
-    if sizes != TEST_SIZES[dataset] or not scored.issuperset(excluded):
+    sizes = len(test_ids), len(null_ids), len(excluded), len(shared)
+    if sizes != TEST_SIZES[dataset]:
         raise ValueError(f"Historical test cohort changed: {sizes}")
     return {
         "dataset": dataset, "official_sha256": hashlib.sha256(official.read_bytes()).hexdigest(),
         "source_files": {name: path.name for name, path in sources.items()},
-        "raw": len(test_ids), "scored": len(scored), "unlabeled": len(test_ids - scored),
-        "clean_raw": len(test_ids) - len(excluded), "clean_scored": len(scored) - len(excluded),
+        **_test_counts(test_ids, null_ids),
+        "clean_raw": len(test_ids) - len(excluded), "clean_scored": len(test_ids) - len(excluded),
         "overlap_questions": len(shared), "overlap_rows": len(excluded),
         "overlap_by_level": levels, "overlap_by_source": reasons,
-        "scored_ids_sha256": _id_digest(scored), "excluded_ids_sha256": _id_digest(excluded),
+        "excluded_ids_sha256": _id_digest(excluded),
         "excluded_ids": excluded,
     }
 
 
 def load_test_manifest(dataset):
     manifest = json.loads((TEST_MASKS / f"{dataset}.historical.json").read_text(encoding="utf-8"))
-    expected = TEST_SIZES[dataset]
-    official_hash = hashlib.sha256(paths(dataset, "test")[1].read_bytes()).hexdigest()
+    official = paths(dataset, "test")[1]
+    official_hash = hashlib.sha256(official.read_bytes()).hexdigest()
+    ids, null_ids = official_test_ids(official)
+    excluded = manifest["excluded_ids"]
+    sizes = len(ids), len(null_ids), len(excluded), manifest["overlap_questions"]
     if (manifest["dataset"] != dataset or manifest["official_sha256"] != official_hash
-            or (manifest["raw"], manifest["scored"], len(manifest["excluded_ids"]),
-                manifest["overlap_questions"]) != expected
-            or _id_digest(manifest["excluded_ids"]) != manifest["excluded_ids_sha256"]):
+            or sizes != TEST_SIZES[dataset] or manifest["raw"] != len(ids)
+            or manifest["overlap_rows"] != len(excluded) or not ids.issuperset(excluded)
+            or manifest["clean_raw"] != len(ids) - len(excluded)
+            or _id_digest(excluded) != manifest["excluded_ids_sha256"]):
         raise ValueError("Official test file or historical exclusion list changed")
+    # Original manifests omitted exactly the explicit nulls. Authenticate those
+    # IDs before upgrading the scoring denominator in memory, keeping the mask.
+    counts = _test_counts(ids, null_ids)
+    if "null_answers" not in manifest:
+        previous = ids - null_ids
+        if (manifest["scored"] != len(previous) or manifest["unlabeled"] != len(null_ids)
+                or manifest["scored_ids_sha256"] != _id_digest(previous)
+                or manifest["clean_scored"] != len(previous.difference(excluded))):
+            raise ValueError("Unexpected legacy test cohort")
+        manifest.update(counts, clean_scored=len(ids) - len(excluded))
+    if (any(manifest.get(k) != v for k, v in counts.items())
+            or manifest["clean_scored"] != manifest["clean_raw"]):
+        raise ValueError("Full test scoring cohort changed")
     return manifest
 
 
@@ -92,11 +111,11 @@ def evaluate_one(engine, policy, qa, *, ablation="full", max_turns=10, variant="
     episode = rollout(engine, policy, qa.question, hint=qa.hint, max_turns=max_turns,
                       timeline=ablation != "no-timeline", dynamic=ablation != "no-evolution",
                       system_prompt=STUDENT_PROMPTS[variant])
-    predictions = parse_answer(episode.answer, episode.graph)
+    predictions = [] if episode.error else parse_answer(episode.answer, episode.graph)
     reward = score(episode, qa.answers, kind=qa.kind, level=qa.level)
     return {
         "id": qa.qid, "difficulty": qa.difficulty, "level": qa.level, "kind": qa.kind,
-        "predictions": predictions, **metrics(predictions, qa.answers),
+        "null_answer": qa.null_answer, "predictions": predictions, **metrics(predictions, qa.answers),
         "reward": asdict(reward), "initialized": episode.graph is not None,
         "retrieved": bool(episode.stats.requests), "think_flags": episode.stats.think_flags,
         "bound": bool(episode.stats.bindings), "answered": episode.answer is not None,
@@ -113,6 +132,8 @@ def summarize(records):
         for key in ("overall", "difficulty/" + row["difficulty"], "level/" + row["level"],
                     "kind/" + row["kind"]):
             groups[key].append(row)
+        if row.get("null_answer"):
+            groups["null_answer"].append(row)
     report = {}
     for name, group in groups.items():
         report[name] = {
@@ -130,13 +151,22 @@ def summarize(records):
     return report
 
 
+def _check_test_coverage(records, manifest):
+    seen = {r["id"] for r in records}
+    if (len(seen) != len(records) or len(seen) != manifest["scored"]
+            or _id_digest(seen) != manifest["scored_ids_sha256"]
+            or not seen.issuperset(manifest.get("excluded_ids", {}))):
+        raise ValueError("Full evaluation requires every official ID exactly once")
+    if "null_ids_sha256" in manifest:
+        null_ids = {r["id"] for r in records if r.get("null_answer")}
+        if _id_digest(null_ids) != manifest["null_ids_sha256"]:
+            raise ValueError("Explicit null test cohort changed")
+
+
 def dual_test_summary(records, manifest):
     """Both metrics share identical predictions, with exclusions based only on original IDs."""
-    seen = {r["id"] for r in records}
+    _check_test_coverage(records, manifest)
     excluded = manifest["excluded_ids"]
-    if (len(seen) != len(records) or len(seen) != manifest["scored"]
-            or _id_digest(seen) != manifest["scored_ids_sha256"] or not seen.issuperset(excluded)):
-        raise ValueError("Dual reporting requires every scored official ID exactly once")
     clean = [r for r in records if r["id"] not in excluded]
     overlap = [r for r in records if r["id"] in excluded]
     return {"official": summarize(records), "clean": summarize(clean),
@@ -183,6 +213,9 @@ def main():
         print(json.dumps({k: v for k, v in manifest.items() if k != "excluded_ids"}))
         return
     manifest = load_test_manifest(args.dataset) if args.dual_test else None
+    full_test = args.split == "test" and args.limit is None and not args.qa
+    if full_test and not manifest:
+        counts = _test_counts(*official_test_ids(paths(args.dataset, "test")[1]))
     adapter = {"sft-only": args.sft_adapter, "no-reverse": args.uniform_adapter}.get(
         args.ablation, args.adapter)
     variant = prompt_variant(args.model, args.prompt_variant, adapter)
@@ -214,6 +247,9 @@ def main():
         report["test_views"] = dual_test_summary(results, manifest)
         report["summary"] = report["test_views"]["official"]
     else:
+        if full_test:
+            _check_test_coverage(results, counts)
+            report["test_counts"] = counts
         report["summary"] = summarize(results)
     (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if manifest:

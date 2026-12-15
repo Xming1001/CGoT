@@ -23,6 +23,8 @@ def parse_answer(text, graph=None):
     if not text or not text.strip():
         return []
     text = text.strip()
+    if text.casefold() == "null":
+        return ["No Answer"]
     if text.startswith("[") and text.endswith("]"):
         try:
             values = json.loads(text)
@@ -42,9 +44,14 @@ def parse_answer(text, graph=None):
     return [text]
 
 
+def _answer_key(value):
+    text = normalize(value)
+    return "no answer" if text == "null" else text
+
+
 def metrics(predictions, answers):
-    pred = [normalize(p) for p in predictions]
-    p, g = set(pred), set(map(normalize, answers))
+    pred = [_answer_key(p) for p in predictions]
+    p, g = set(pred), set(map(_answer_key, answers))
     hits = float(bool(pred) and pred[0] in g)
     exact = float(bool(g) and p == g)
     f1 = 2 * len(p & g) / max(1, len(p) + len(g))
@@ -215,7 +222,7 @@ def _boolean_witness(graph, live, value):
 def interval_refusal(graph, operation, level):
     """Require a temporal contradiction on every joint binding of the named events."""
     from .bi_layer_graph import _union
-    if not graph.timeline_enabled or operation not in ("intersection", "union"):
+    if not graph.timeline_enabled or operation not in ("intersection", "union", "duration"):
         return False
     live = [e for e in graph.edges.values() if e.status != "PRUNED"]
     if len(live) not in (2, 3) or len(live) != {"medium": 2, "complex": 3}.get(level, len(live)):
@@ -227,6 +234,10 @@ def interval_refusal(graph, operation, level):
         return False
     if operation == "intersection":
         return graph.compute_group_overlap([e.edge_id for e in live]).disjoint_days is not None
+    if operation == "duration":
+        # Sharing only an endpoint is an intersection with no positive duration.
+        return all(max(s.ts for s in spans) >= min(s.te for s in spans)
+                   for spans in product(*(set(b.spans) for b in facts)))
     # A chain A--B--C may have no common date and still form a single union.
     return all(len(_union(spans)) > 1 for spans in product(*(set(b.spans) for b in facts)))
 
@@ -236,11 +247,11 @@ def grounded(predictions, graph, *, kind=None, level=None):
     if graph is None or not predictions:
         return False
     live = [e for e in graph.edges.values() if e.status != "PRUNED"]
-    values = set(map(normalize, predictions))
+    values = set(map(_answer_key, predictions))
     if "no answer" in values:
         if len(predictions) != 1:
             return False
-        if kind in ("intersection", "union"):
+        if kind in ("intersection", "union", "duration"):
             return interval_refusal(graph, kind, level)
         if any(e.status == "EMPTY" for e in live):
             return True

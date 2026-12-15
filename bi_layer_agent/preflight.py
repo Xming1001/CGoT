@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from .datasets import DATASETS, answer_list, date_label, format_key, load_facts, paths, rows
+from .datasets import DATASETS, answer_list, date_label, format_key, is_null_answer, load_facts, paths, rows
 from .reward import metrics
 from .schema import NEG_INF, POS_INF, date_parts, format_day, ordinal_day, parse_span
 
@@ -153,15 +153,16 @@ def preflight(name, split="test"):
     _, train = paths(name, "train")
     profile = calibrate(train)
     events, matched = Counter(), set()
-    counts = Counter()
+    counts = Counter(unlabeled=0, null_answers=0)
     multi_example = None
     for row in rows(qa, split):
         if name == "cron":
             events.update(row.get("events", []))
-        labels = answer_list(row)
+        labels = answer_list(row, split=split)
         if not labels:
             counts["unlabeled"] += 1
             continue
+        counts["null_answers"] += is_null_answer(row)
         counts["scored"] += 1
         counts[row.get("qlabel", row.get("question_level", "other"))] += 1
         if len(set(labels)) > 1:

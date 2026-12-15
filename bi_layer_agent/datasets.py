@@ -106,37 +106,55 @@ class QA:
     qid: str
     hint: str = ""
     level: str = ""
+    null_answer: bool = False
 
 
-def answer_list(row):
+def is_null_answer(row):
+    """An explicit JSON null is distinct from an absent label or an empty list."""
+    key = "answers" if "answers" in row else "answer"
+    return key in row and row[key] is None
+
+
+def answer_list(row, *, split=None):
+    test = (split or row.get("split")) == "test"
+    if test and is_null_answer(row):
+        return ["No Answer"]
     labels = row.get("answers", row.get("answer"))
-    if labels is None:
-        return []
     if not isinstance(labels, list):
         labels = [labels]
-    return [str(a) for a in labels if a is not None]
+    answers = [str(a) for a in labels if a is not None]
+    if test and not any(a.strip() for a in answers):
+        raise ValueError(f"Missing test answer for ID {row.get('quid', row.get('id'))}")
+    return answers
+
+
+def official_test_ids(path):
+    """Read every official test ID, including the subset explicitly labeled null."""
+    seen, null_ids = set(), set()
+    for row in rows(path):
+        qid = str(row.get("quid", row.get("id")))
+        if (row.get("split", "test") != "test" or qid == "None" or qid in seen
+                or not row.get("question", "").strip()):
+            raise ValueError("Official test requires unique IDs and nonempty questions")
+        seen.add(qid)
+        answer_list(row, split="test")
+        if is_null_answer(row):
+            null_ids.add(qid)
+    return seen, null_ids
 
 
 def icews_test_info():
-    """Validate the exact offline OOD inputs and report both test denominators."""
+    """Validate the exact offline OOD inputs and report the full test denominator."""
     kg, qa = paths("icews", "test")
     for path in (kg, qa):
         if not path.is_file():
             raise FileNotFoundError(f"Missing ICEWS test input: {path}")
     facts = sum(1 for _ in load_facts(kg))
-    seen = set()
-    scored = 0
-    for row in rows(qa):
-        qid = str(row.get("id"))
-        if (row.get("split", "test") != "test" or qid == "None" or qid in seen
-                or not row.get("question", "").strip()):
-            raise ValueError("ICEWS requires unique test IDs and nonempty questions")
-        seen.add(qid)
-        scored += bool(answer_list(row))
-    if not facts or not scored:
+    seen, null_ids = official_test_ids(qa)
+    if not facts or not seen:
         raise ValueError("Empty ICEWS graph or no scorable test questions")
     return {"dataset": "icews", "split": "test", "facts": facts, "raw": len(seen),
-            "scored": scored, "unlabeled": len(seen) - scored}
+            "scored": len(seen), "unlabeled": 0, "null_answers": len(null_ids)}
 
 
 def format_key(row):
@@ -150,7 +168,7 @@ def format_key(row):
 
 def load_questions(path, *, split=None, hints=None, paraphrase=False):
     for i, row in enumerate(rows(path, split)):
-        answers = answer_list(row)
+        answers = answer_list(row, split=split)
         if not answers:
             continue
         level = row.get("qlabel", row.get("question_level", row.get("difficulty", "hard")))
@@ -158,4 +176,4 @@ def load_questions(path, *, split=None, hints=None, paraphrase=False):
         question = (row.get("paraphrased_question") if paraphrase else None) or row["question"]
         kind = row.get("qtype") or row.get("temporal_relation") or row.get("kind", level)
         yield QA(question, answers, difficulty, kind, str(row.get("quid", row.get("id", i))),
-                 (hints or {}).get(format_key(row), ""), level)
+                 (hints or {}).get(format_key(row), ""), level, null_answer=is_null_answer(row))

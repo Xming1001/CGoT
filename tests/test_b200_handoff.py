@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import unittest
 
-from bi_layer_agent import datasets, eval as evaluation, train_sft
+from bi_layer_agent import datasets, eval as evaluation, train_grpo, train_sft
 from bi_layer_agent.clean_splits import fingerprint, write
 from bi_layer_agent.rollout import check_checkpoint_dataset
 from bi_layer_agent.train_grpo import default_steps, reverse_capacity, stage_counts
@@ -116,20 +116,27 @@ class HandoffRoutes(unittest.TestCase):
                    "question_level": "simple", "answer_type": "subject"}
             save_json(qa, [row, dict(row, id=2, answer=None)])
             self.assertEqual(datasets.icews_test_info(), {"dataset": "icews", "split": "test",
-                                                         "facts": 1, "raw": 2, "scored": 1, "unlabeled": 1})
+                "facts": 1, "raw": 2, "scored": 2, "unlabeled": 0, "null_answers": 1})
             output = directory / "result"
             argv = ["eval", "--dataset", "icews", "--domain", "ood", "--split", "test",
                     "--model", str(directory), "--lexical-only", "--output", str(output)]
+            from tests.test_environment import INIT, policy
+            actions = [INIT, "<answer>A</answer>", INIT, "<answer>no answer</answer>"]
             with patch("sys.argv", argv), patch.object(evaluation, "load_model",
-                    return_value=(SimpleNamespace(dtype="fp32"), None)), patch.object(evaluation, "LocalPolicy"), \
-                    patch.object(evaluation, "evaluate_one", return_value=({"id": "1"}, None)) as evaluate, \
-                    patch.object(evaluation, "summarize", return_value={"overall": {"n": 1}}), \
+                    return_value=(SimpleNamespace(dtype="fp32"), None)), \
+                    patch.object(evaluation, "LocalPolicy", return_value=policy(actions)), \
+                    patch.object(evaluation, "evaluate_one", wraps=evaluation.evaluate_one) as evaluate, \
                     patch("bi_layer_agent.rollout.calibrate", side_effect=AssertionError("runtime calibration")), \
                     redirect_stdout(io.StringIO()):
                 evaluation.main()
-            evaluate.assert_called_once()
-            self.assertEqual(evaluate.call_args.args[2].hint, "canonical name")
+            self.assertEqual(evaluate.call_count, 2)
+            self.assertEqual([c.args[2].hint for c in evaluate.call_args_list], ["canonical name"] * 2)
+            self.assertEqual(evaluate.call_args.args[2].answers, ["No Answer"])
             report = json.loads((output / "report.json").read_text())
+            self.assertEqual(report["test_counts"]["null_answers"], 1)
+            self.assertEqual(report["summary"]["overall"]["n"], 2)
+            self.assertEqual(report["summary"]["null_answer"]["exact_set_em"], 1.0)
+            self.assertEqual(len((output / "predictions.jsonl").read_text().splitlines()), 2)
             self.assertEqual((report["domain"], report["dataset"]), ("ood", "icews"))
             self.assertNotIn("test_views", report)
 
@@ -149,6 +156,8 @@ class HandoffRoutes(unittest.TestCase):
             stub.chmod(0o700)
             env = dict(os.environ, PYTHON_BIN=str(stub), BILAYER_STAGE_DIR=str(stage),
                        BILAYER_E5=str(root), SFT_SOURCE="auto", PROMPT_VARIANT="standard")
+            for name in ("STEPS", "BATCH_SIZE", "GROUP_SIZE", "SAVE_EVERY", "FULL_POOL", "RESUME_FROM"):
+                env.pop("GRPO_" + name, None)
 
             def call(mode, task, ok=True):
                 res = subprocess.run(["bash", str(script), mode, "base", task, "out"],
@@ -159,6 +168,22 @@ class HandoffRoutes(unittest.TestCase):
             for task in ("multitq", "cron", "all"):
                 args = call("sft", task)
                 self.assertEqual(args[args.index("--dataset") + 1], task)
+            for mode, copies in (("check", 2), ("grpo", 1)):
+                args = call(mode, "cron")
+                for opt, value in (("--steps", "500"), ("--batch-size", "16"),
+                                   ("--group-size", "8"), ("--save-every", "100")):
+                    self.assertEqual([args[i+1] for i, v in enumerate(args) if v == opt], [value] * copies)
+            env.update(GRPO_STEPS="20", GRPO_BATCH_SIZE="2", GRPO_GROUP_SIZE="6", GRPO_SAVE_EVERY="0")
+            for mode in ("grpo", "check"):
+                args = call(mode, "multitq")
+                for opt, value in (("--steps", "20"), ("--batch-size", "2"),
+                                   ("--group-size", "6"), ("--save-every", "0")):
+                    self.assertEqual(args[args.index(opt) + 1], value)
+            env.update(GRPO_FULL_POOL="1", GRPO_RESUME_FROM="step-100")
+            args = call("grpo", "cron")
+            self.assertIn("--full-pool", args)
+            self.assertNotIn("--steps", args)
+            self.assertEqual(args[args.index("--resume-from") + 1], "step-100")
             for task in ("multitq", "cron", "icews"):
                 args = call("test", task)
                 self.assertEqual(args[args.index("--split") + 1], "test")
@@ -188,16 +213,152 @@ class HandoffRoutes(unittest.TestCase):
             lock = root / "zero_leakage_audit.json"
             audit = {"status": "passed", "scope": "final", "strict_only": True, "files": {}}
             save_json(lock, audit)
-            self.assertEqual(default_steps(root, "cron", "reverse", "both"), 300)
+            self.assertEqual(default_steps(root, "cron", "reverse", "both"), 500)
             budgets = {"cron": (11995, 2843, 14628), "multitq": (102700, 282592, 125244)}
             save_json(plan, {"datasets": {k: {"steps": n} for k, (_, _, n) in budgets.items()}})
             audit["files"]["strict/grpo_plan.json"] = fingerprint(plan)
             save_json(lock, audit)
             for task, (hard, easy, total) in budgets.items():
                 self.assertEqual(reverse_capacity(hard, easy), total)
-                self.assertEqual(default_steps(root, task, "reverse", "both"), total)
+                self.assertEqual(default_steps(root, task, "reverse", "both"), 500)
+                self.assertEqual(default_steps(root, task, "reverse", "1"), 200)
+                self.assertEqual(default_steps(root, task, "reverse", "2"), 300)
+                self.assertEqual(default_steps(root, task, "reverse", "both", full_pool=True), total // 16)
+                self.assertEqual(default_steps(root, task, "reverse", "both", batch_size=1,
+                                               full_pool=True), total)
                 self.assertEqual(sum(stage_counts(total)[:2]), hard)
                 self.assertGreater(sum(stage_counts(total + 1)[:2]), hard)
             plan.write_text("{}")
             with self.assertRaises(ValueError):
-                default_steps(root, "cron", "reverse", "both")
+                default_steps(root, "cron", "reverse", "both", full_pool=True)
+
+
+class GrpoBatches(unittest.TestCase):
+    def setUp(self):
+        # Transformers memory-maps weights. NFS can leave an open .nfs file
+        # during cleanup, so keep these tiny synthetic checkpoints node-local.
+        scratch = os.environ.get("SLURM_TMPDIR") or ("/tmp" if Path("/tmp").is_dir() else None)
+        folder = TemporaryDirectory(dir=scratch)
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.base = self.root / "sft"
+        self.base.mkdir()
+        self.kg = self.root / "kg.csv"
+        self.kg.write_text("id,subject,predicate,object,start_time,end_time\n1,A,R,B,2000,2002\n")
+
+    def pools(self, hard, easy):
+        files = {}
+        for stage, size in ((1, hard), (2, hard + easy)):
+            path = self.root / "strict" / f"cron.rl_s{stage}.jsonl"
+            write(path, (dict(id=i, question=f"Question {i}?", answer="A", split="train",
+                              question_level="medium" if i < hard else "simple") for i in range(size)))
+            files[str(path.relative_to(self.root))] = fingerprint(path)
+        save_json(self.root / "zero_leakage_audit.json",
+                  {"status": "passed", "scope": "final", "strict_only": True, "files": files})
+
+    def cli(self, output, *extra):
+        argv = ["grpo", "--dataset", "cron", "--data-root", str(self.root), "--model", str(self.base),
+                "--kg", str(self.kg), "--lexical-only", "--device", "cpu", "--output", str(output), *extra]
+        stream = io.StringIO()
+        with patch("sys.argv", argv), redirect_stdout(stream):
+            train_grpo.main()
+        return json.loads(stream.getvalue().splitlines()[0])
+
+    def test_check_data_default_500_batches_and_no_reuse_across_stages(self):
+        self.pools(6560, 1440)
+        output = self.root / "unused"
+        report = self.cli(output, "--check-data")
+        self.assertFalse(output.exists())
+        self.assertEqual([report[k] for k in ("steps", "batch_size", "group_size", "save_every")],
+                         [500, 16, 8, 100])
+        self.assertEqual([report[k] for k in ("total_questions", "unique_ids", "unique_questions",
+                                               "total_rollouts")], [8000, 8000, 8000, 64000])
+        self.assertEqual(report["stages"], {"1/hard": 3200, "2/hard": 3360, "2/easy": 1440})
+        plan = train_grpo.schedule(self.root, "cron", 500, 42)
+        self.assertEqual([phase for phase, _ in plan], [1] * 3200 + [2] * 4800)
+        args = SimpleNamespace(steps=500, batch_size=16, group_size=8)
+        with self.assertRaisesRegex(ValueError, "normalized question"):
+            duplicate = datasets.QA(" QUESTION  " + plan[1][1].qid + "!!", ["A"], "hard", "medium", "new")
+            train_grpo.schedule_summary(args, [(1, duplicate)] + plan[1:])
+        with self.assertRaisesRegex(ValueError, "Insufficient"):
+            self.cli(output, "--check-data", "--steps", "501")
+
+    def test_stage2_reads_legacy_and_batched_ids(self):
+        self.pools(16, 8)
+        trace = self.base / "training.jsonl"
+        save_json(self.base / "bilayer.json", {"dataset": "cron", "stage": "1"})
+        write(trace, [{"question_id": "0"}, {"question_id": "1"}])
+        self.assertEqual(train_grpo.stage1_ids(self.base, "cron"), {"0", "1"})
+        save_json(self.base / "bilayer.json", {"dataset": "cron", "stage": "1", "batch_size": 2, "steps": 2})
+        write(trace, [{"stage": 1, "question_ids": ["0", "1"]}, {"stage": 1, "question_ids": ["2", "3"]}])
+        used = train_grpo.stage1_ids(self.base, "cron")
+        self.assertEqual(used, {"0", "1", "2", "3"})
+        second = train_grpo.schedule(self.root, "cron", 1, 42, stage="2", exclude=used)
+        self.assertTrue(used.isdisjoint(q.qid for _, q in second))
+        write(trace, [{"stage": 1, "question_ids": ["0", "1"]}, {"stage": 1, "question_ids": ["1", "3"]}])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            train_grpo.stage1_ids(self.base, "cron")
+
+    @unittest.skipUnless(find_spec("torch") and find_spec("transformers"), "Requires CPU PyTorch")
+    def test_real_tiny_weights_batched_log_checkpoint_and_resume(self):
+        import torch
+        from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
+        from bi_layer_agent.rollout import Turn
+        self.pools(68, 20)
+        tok = header_tokenizer()
+        config = LlamaConfig(vocab_size=len(tok), hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                             num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=64)
+        LlamaForCausalLM(config).save_pretrained(self.base)
+        tok.save_pretrained(self.base)
+        save_json(self.base / "bilayer.json", {"sft_dataset": "cron", "prompt_variant": "standard"})
+        output = self.root / "trained"
+        resumed = self.root / "continued"
+        samples = []
+
+        def sample(engine, policy, question, **opts):
+            index = len(samples)
+            samples.append(question)
+            # One active question in each batch except batch three, which is flat.
+            reward = float(index % 2 if index % 128 < 8 and index // 128 != 2 else 0)
+            return SimpleNamespace(samples=[Turn("test", [3, 5, 6], [7 + index % 2])], total=reward)
+
+        with patch.object(train_grpo, "rollout", new=sample), \
+                patch.object(train_grpo, "score", new=lambda ep, *a, **kw: ep):
+            self.cli(output, "--steps", "5", "--batch_size", "16", "--save-every", "2")
+            self.assertEqual(len(samples), 5 * 16 * 8)
+            self.assertEqual(len(set(samples)), 5 * 16)
+            rows = [json.loads(line) for line in (output / "training.jsonl").read_text().splitlines()]
+            self.assertEqual([r["stage"] for r in rows], [1, 1, 2, 2, 2])
+            self.assertEqual([r["updated"] for r in rows], [True, True, False, True, True])
+            self.assertEqual([r["active_questions"] for r in rows], [1, 1, 0, 1, 1])
+            self.assertEqual([r["step"] for r in rows], list(range(1, 6)))
+            self.assertTrue(all(len(r["question_ids"]) == len(r["rewards"]) == 16 for r in rows))
+            self.assertEqual(len({qid for r in rows for qid in r["question_ids"]}), 80)
+            self.assertEqual(rows[0]["mean_reward"], 4/128)
+            self.assertEqual(rows[2]["loss"], 0)
+            self.assertEqual({p.name for p in output.glob("step-*")}, {"step-2", "step-4"})
+            for path, steps, updates in ((output / "step-2", 2, 2), (output / "step-4", 4, 3), (output, 5, 4)):
+                info = json.loads((path / "bilayer.json").read_text())
+                self.assertEqual((info["steps"], info["updated_steps"], info["batch_size"]), (steps, updates, 16))
+                self.assertEqual((info["total_questions"], info["total_rollouts"]), (steps*16, steps*128))
+                self.assertEqual(len((path / "training.jsonl").read_text().splitlines()), steps)
+                self.assertTrue((path / "model.safetensors").is_file())
+                self.assertEqual(AutoTokenizer.from_pretrained(path).get_vocab(), tok.get_vocab())
+                self.assertTrue(LlamaForCausalLM.from_pretrained(path).config.use_cache)
+            step2 = output / "step-2"
+            self.assertEqual(len(train_grpo.stage1_ids(step2, "cron")), 32)
+            initial = LlamaForCausalLM.from_pretrained(self.base)
+            trained = LlamaForCausalLM.from_pretrained(output)
+            self.assertFalse(torch.equal(initial.lm_head.weight, trained.lm_head.weight))
+            with self.assertRaisesRegex(ValueError, "seed"):
+                self.cli(resumed, "--steps", "5", "--resume-from", str(step2), "--seed", "10", "--check-data")
+            sample_order = list(samples)
+            del samples[2*128:]
+            summary = self.cli(resumed, "--steps", "5", "--resume-from", str(step2), "--save-every", "0")
+            self.assertEqual(summary["completed_steps"], 2)
+            self.assertEqual(sample_order, samples)
+            self.assertFalse(list(resumed.glob("step-*")))
+            resumed_log = [json.loads(line) for line in (resumed / "training.jsonl").read_text().splitlines()]
+            self.assertEqual(resumed_log[:2], rows[:2])
+            self.assertEqual([r["question_ids"] for r in resumed_log], [r["question_ids"] for r in rows])
+            self.assertTrue(json.loads((resumed / "bilayer.json").read_text())["optimizer_reinitialized"])

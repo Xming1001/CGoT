@@ -61,11 +61,22 @@ for path in info["files"]:
     if not mixed and path.split("/")[0] in ("derived","with_no_answer"):
         raise RuntimeError("Derived file listed for an official-only package")
     include(STAGE/path,"bi_layer_agent/runs/stage1/"+path)
+test_counts = {}
 for name in ("multitq","cron"):
     mask = load_test_manifest(name)
     mask["source_files"] = {kind: Path(file).name for kind,file in mask["source_files"].items()}
+    test_counts[name] = {k: mask[k] for k in ("raw", "scored", "null_answers", "clean_scored")}
     portable_json(mask, f"bi_layer_agent/runs/tempr1_clean/test/{name}.historical.json")
 icews = icews_test_info()
+test_counts["icews"] = {k: icews[k] for k in ("raw", "scored", "null_answers")}
+profile = read(pkg / "preflight.json")
+for name, counts in test_counts.items():
+    expected = profile[name]["questions"]
+    if (counts["raw"] != counts["scored"] or counts["scored"] != expected["scored"]
+            or counts["null_answers"] != expected["null_answers"]):
+        raise ValueError(f"Full test coverage differs from preflight for {name}")
+if icews["facts"] != profile["icews"]["facts"]:
+    raise ValueError("ICEWS graph size differs from preflight")
 print("ICEWS OOD", json.dumps(icews), flush=True)
 for file in paths("icews", "test"):
     include(file, "Temp-R1-vllm085/data/" + file.relative_to(DATA).as_posix())
@@ -114,7 +125,7 @@ target.with_suffix(".partial").replace(target)
 archive_sha=sha(target)
 (destination/inventory_name).write_text(json.dumps({"archive":target.name, "sha256":archive_sha,
     "default_sft":info["default_sft"], "rows":info["combined_sft" if mixed else "final_sft"]["rows"],
-    "icews":icews,"bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
+    "test_counts":test_counts,"icews":icews,"bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
 (destination/(target.name+".sha256")).write_text(f"{archive_sha}  {target.name}\n")
 print("Packaged", len(manifest), "files plus SHA256SUMS.", target.name, target.stat().st_size, archive_sha)
 PY

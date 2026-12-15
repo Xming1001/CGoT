@@ -35,6 +35,18 @@ def events(*intervals):
 
 
 class ProofTests(unittest.TestCase):
+    def test_no_positive_joint_duration_including_touching_endpoints(self):
+        g = events([("1998-01-01", "2002-01-01")], [("2002-01-01", "2004-01-01")])
+        self.assertTrue(grounded(["no answer"], g, kind="duration", level="medium"))
+        self.assertFalse(grounded(["No Answer"], g, kind="intersection", level="medium"))
+        self.assertFalse(grounded(["No Answer"], g, kind="duration", level="complex"))
+        g.edges["B"].bindings[0].spans.append(parse_span("2001-01-01", "2004-01-01"))
+        self.assertFalse(grounded(["No Answer"], g, kind="duration", level="medium"))
+        g = events([("1998", "2002")], [("2001", "2005")], [("2004", "2008")])
+        self.assertTrue(grounded(["null"], g, kind="duration", level="complex"))
+        g.edges["B"].status = "EMPTY"
+        self.assertFalse(grounded(["No Answer"], g, kind="duration", level="complex"))
+
     def test_interval_refusal_requires_complete_disconnected_witness(self):
         g = events([("1998", "2002")], [("2001", "2005")], [("2004", "2008")])
         self.assertTrue(grounded(["No Answer"], g, kind="intersection", level="complex"))

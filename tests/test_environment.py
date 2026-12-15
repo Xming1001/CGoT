@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from bi_layer_agent.datasets import QA
+from bi_layer_agent.datasets import QA, answer_list
 from bi_layer_agent.eval import evaluate_one, summarize
 from bi_layer_agent.hybrid_engine import HybridEngine
 from bi_layer_agent.prompts import ProtocolError, SYSTEM_PROMPT, feedback, has_think, parse_action
@@ -87,6 +87,24 @@ class InteractionTests(unittest.TestCase):
         for item in ep.messages[3::2]:
             if item["role"] == "user":
                 self.assertLessEqual(len(item["content"].encode()), 250)
+
+    def test_no_answer_and_null_score_equally_without_rewarding_silence(self):
+        for label in (None, "No Answer", "no answer"):
+            qa = QA("Joint duration?", answer_list({"answer": label}, split="test"),
+                    "hard", "duration", "joint", level="medium", null_answer=label is None)
+            for prediction in ("no answer", "No Answer", "NO ANSWER", "null", " NULL "):
+                row, ep = evaluate_one(self.engine, policy([INIT, action("answer", prediction)]), qa)
+                self.assertIsNone(ep.error)
+                for key in ("hits_at_1", "exact_set_em", "f1"):
+                    self.assertEqual(row[key], 1.0)
+                self.assertEqual(row["reward"]["outcome"], 1.0)
+                self.assertFalse(row["grounded_correct"])  # no bound facts in this fixture
+            for seq in ([INIT], [INIT, "<answer></answer>"], [INIT, "null"], [INIT, action("answer", "0")],
+                        [INIT, action("answer", "No")], [action("answer", "No Answer")]):
+                row, _ = evaluate_one(self.engine, policy(seq), qa, max_turns=len(seq))
+                self.assertEqual([row[k] for k in ("hits_at_1", "exact_set_em", "f1")], [0.0] * 3)
+        row, _ = evaluate_one(self.engine, policy([INIT, action("answer", "No Answer")]), self.qa)
+        self.assertEqual(row["f1"], 0)
 
     def test_malformed_actions(self):
         for text in (

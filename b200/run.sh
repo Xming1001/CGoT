@@ -26,8 +26,16 @@ case "$mode/$dataset" in
 esac
 out="${4:-$PWD/checkpoints}"
 variant="${PROMPT_VARIANT:-standard}"
-step_args=()
-if [[ -n "${GRPO_STEPS:-}" ]]; then step_args=(--steps "$GRPO_STEPS"); fi
+GRPO_STEPS="${GRPO_STEPS:-500}"
+GRPO_BATCH_SIZE="${GRPO_BATCH_SIZE:-16}"
+GRPO_GROUP_SIZE="${GRPO_GROUP_SIZE:-8}"
+GRPO_SAVE_EVERY="${GRPO_SAVE_EVERY:-100}"
+grpo_args=(--batch-size "$GRPO_BATCH_SIZE" --group-size "$GRPO_GROUP_SIZE" --save-every "$GRPO_SAVE_EVERY")
+if [[ "${GRPO_FULL_POOL:-0}" == 1 ]]; then
+    grpo_args+=(--full-pool)
+else
+    grpo_args+=(--steps "$GRPO_STEPS")
+fi
 device="${DEVICE:-cuda:0}"
 case "$variant" in standard|compact) ;; *) echo 'Choose standard or compact' >&2; exit 2;; esac
 if [[ -e SHA256SUMS ]]; then sha256sum --quiet --check SHA256SUMS; fi
@@ -64,7 +72,7 @@ if [[ "$mode" == check ]]; then
     done
     for task in cron multitq; do
         "$python_bin" -B -m bi_layer_agent.train_grpo --dataset "$task" --data-root "$root" \
-            --output "$out" --check-data --group_size 8 --max_turns 10 "${step_args[@]}"
+            --output "$out" --check-data --max_turns 10 "${grpo_args[@]}"
     done
     "$python_bin" -B - "$model" "$default_source" <<'PY'
 import json, sys
@@ -78,7 +86,8 @@ from bi_layer_agent.zero_leakage_audit import STAGE, jsonlines
 from transformers import AutoTokenizer
 for name in ("cron","multitq"):
     info = load_test_manifest(name)
-    print(name, "official/clean scorable", info["scored"], info["clean_scored"])
+    print(name, "official/clean scorable", info["scored"], info["clean_scored"],
+          "null answers", info["null_answers"])
 print("ICEWS OOD", json.dumps(icews_test_info()), flush=True)
 assert len(group_advantages([0.0]*4+[1.0]*4)) == 8
 if sys.argv[1]:
@@ -132,8 +141,9 @@ sft)
         --gradient_accumulation_steps "${SFT_ACCUM:-8}" --output "$out"
     ;;
 grpo)
+    if [[ -n "${GRPO_RESUME_FROM:-}" ]]; then grpo_args+=(--resume-from "$GRPO_RESUME_FROM"); fi
     "$python_bin" -B -m bi_layer_agent.train_grpo "${common[@]}" "${graph[@]}" --finetune full \
-        --stage both --group_size 8 "${step_args[@]}" --lr "${GRPO_LR:-2e-6}" --output "$out"
+        --stage both "${grpo_args[@]}" --lr "${GRPO_LR:-2e-6}" --output "$out"
     ;;
 dev)
     "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" --split dev --domain in --output "$out"

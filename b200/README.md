@@ -7,12 +7,12 @@
 
 ## 合作者快速开始
 
-两条链路分别从同一份原始基座起步，独立保存完整权重。
+两条链路分别从同一份原始基座起步，独立保存完整权重。**每个数据集默认执行 500 步 GRPO，每步 16 道独立题，每题在线采样 8 条轨迹，共 8,000 道不同题、64,000 条轨迹。每 100 步保存一次完整检查点到 `step-<N>/`。**
 
 | 训练链路 | SFT 对话 / 监督动作 | GRPO 默认抽题 / 在线轨迹 | 最终评测 |
 |---|---:|---:|---|
-| MultiTQ → MultiTQ | 805 / 4,758 | 125,244 / 1,001,952 | 用 MultiTQ 检查点测 MultiTQ |
-| CRON → CRON | 951 / 5,368 | 14,628 / 117,024 | 同一个 CRON 检查点测 CRON 域内和 ICEWS 域外 |
+| MultiTQ → MultiTQ | 805 / 4,758 | 8,000 / 64,000 | 用 MultiTQ 检查点测 MultiTQ |
+| CRON → CRON | 951 / 5,368 | 8,000 / 64,000 | 同一个 CRON 检查点测 CRON 域内和 ICEWS 域外 |
 
 CRON 的 951 条含 880 条官方原题和 71 条审核通过的派生拒答。ICEWS 只用于域外测试，不参加 SFT、GRPO 或选模。两套 GRPO 均在线采样，无需调教师 API 或提前生成轨迹。
 
@@ -42,7 +42,8 @@ python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/
 python -m pip install -r b200/requirements.txt
 export PYTHON_BIN="$(command -v python)"
 export SFT_SOURCE=auto PROMPT_VARIANT=standard
-unset GRPO_STEPS
+export GRPO_STEPS=500 GRPO_BATCH_SIZE=16 GRPO_GROUP_SIZE=8 GRPO_SAVE_EVERY=100
+export GRPO_FULL_POOL=0
 bash b200/run.sh check "$BASE"
 ```
 
@@ -94,7 +95,7 @@ bilayer_b200/
 │       │   │   ├── sft.{standard,compact}.jsonl # 纯官方 SFT 对照
 │       │   │   ├── {multitq,cron}.sft.jsonl     # 官方 SFT 来源题表
 │       │   │   ├── {multitq,cron}.rl_s{1,2}.jsonl
-│       │   │   └── grpo_plan.json               # 扩容版的分阶段抽题计划
+│       │   │   └── grpo_plan.json               # 显式全池模式的审计上限
 │       │   ├── derived/                         # 拒答父记录、证明和回执
 │       │   └── dev600.jsonl, multitq.dev.jsonl, cron.dev.jsonl
 │       └── tempr1_clean/test/{multitq,cron}.historical.json
@@ -130,22 +131,44 @@ bilayer_b200/
 
 ### 输出与测试口径
 
-每个 SFT 和 GRPO 目录保存完整模型、分词器与 `bilayer.json`。SFT 的 `sft_dataset`、`sft_rows`、`sft_actions` 记录选择范围和每轮训练规模，`trained_rows` 与 `trained_actions` 为跨 epoch 实际累计值。GRPO 的 `training.jsonl` 记录每组奖励及是否更新。每次评测写入独立的 `report.json` 和 `predictions.jsonl`。
+每个 SFT 和 GRPO 目录保存完整模型、分词器与 `bilayer.json`。SFT 的 `sft_dataset`、`sft_rows`、`sft_actions` 记录选择范围和每轮训练规模，`trained_rows` 与 `trained_actions` 为跨 epoch 实际累计值。GRPO 的 `training.jsonl` 每步一行，记录 `step`、`stage`、16 个 `question_ids`、各题的 8 个奖励、`active_questions`、`mean_reward`、`loss` 和 `updated`。每次评测写入独立的 `report.json` 和 `predictions.jsonl`。
 
-| 测试 | 原始记录 | 可计分 | Clean Test | 报告字段 |
-|---|---:|---:|---:|---|
-| MultiTQ 域内 | 54,584 | 54,584 | 54,583 | `test_views.official`、`test_views.clean` |
-| CRON 域内 | 8,344 | 8,146 | 7,981 | `test_views.official`、`test_views.clean` |
-| ICEWS 域外 | 14,621 | 14,541 | 不适用 | `domain=ood`、`summary.overall` |
+| 测试 | 原始记录 | 可计分 | 含 JSON `null` | Clean Test | 报告字段 |
+|---|---:|---:|---:|---:|---|
+| MultiTQ 域内 | 54,584 | 54,584 | 0 | 54,583 | `test_views.official`、`test_views.clean` |
+| CRON 域内 | 8,344 | 8,344 | 198 | 8,179 | `test_views.official`、`test_views.clean` |
+| ICEWS 域外 | 14,621 | 14,621 | 80 | 不适用 | `domain=ood`、`summary.overall` |
 
-域内双口径复用相同预测，历史重题清单仅用于划分统计。ICEWS 使用 108,005 条图谱事实，跳过 80 条缺少答案的记录。程序从 `preflight.json` 加载既有格式提示，评测时无需提供 ICEWS 训练题或单独的实体映射表。
+**官方测试的 77,549 道题全部计分。** CRON 另有 1,529 道文本 `No Answer`，ICEWS 另有 622 道。标准答案为 JSON `null` 或 `No Answer` 时，合法动作 `<answer>no answer</answer>`、`<answer>No Answer</answer>` 和 `<answer>null</answer>` 均算正确，忽略大小写。空输出、超轮次未作答、非法动作都保留在分母中，答案指标计零。真正缺失答案字段会触发错误。`test_counts.null_answers` 和 `summary.null_answer` 分别给出显式 JSON `null` 的题数和分项成绩。`grounded_correct` 另行检查证据。
+
+域内双口径复用相同预测。Clean Test 仅移除冻结的历史重题，MultiTQ 1 道、CRON 165 道。ICEWS 使用 108,005 条图谱事实。程序从 `preflight.json` 加载既有格式提示，评测时无需提供 ICEWS 训练题或单独的实体映射表。
+
+### GRPO 调度与中断续跑
+
+每个数据集独立按 **500 × 16 × 8** 调度。`check` 和 `grpo` 使用相同的环境变量。`GRPO_STEPS=500` 控制批次数，`GRPO_BATCH_SIZE=16` 控制每批题数，`GRPO_GROUP_SIZE=8` 控制每题轨迹数，`GRPO_SAVE_EVERY=100` 控制保存间隔。`check` 输出的 `total_questions`、`unique_ids` 和 `unique_questions` 应均为 8,000，`total_rollouts` 应为 64,000。调度只读已审计的 `strict/` 题表，跨阶段无放回。
+
+| 阶段 | 步数范围 | 难题 | 简单题 | 在线轨迹 |
+|---|---:|---:|---:|---:|
+| Stage 1 | 1–200 | 3,200 | 0 | 25,600 |
+| Stage 2 | 201–500 | 3,360 | 1,440 | 38,400 |
+
+每题在自己的 8 条轨迹内归一化优势。组内奖励完全相同的题不参与梯度计算。其余题按轨迹的动作数平均损失，逐动作反向传播，整批只裁剪一次梯度并更新一次。全批零优势时记录 `updated=false`，不执行优化器更新，也不补抽题。`bilayer.json` 的 `steps` 记录已处理批次，`updated_steps` 记录实际更新次数。
+
+默认在 GRPO 输出目录下生成 `step-100/`、`step-200/`、`step-300/`、`step-400/`、`step-500/`。每份均含完整权重、分词器、`bilayer.json` 和截至该步的 `training.jsonl`。最后还会在输出根目录保存最终模型，请预留六份 GRPO 权重的空间。`GRPO_SAVE_EVERY=0` 可关闭中间保存。
+
+若 MultiTQ 在第 200 步保存后中断，用原来的 SFT 检查点作冻结参考，指定最后一份完整的中间目录，写入**新的输出目录**。保持原总步数、批量、种子和课程配置。程序核对历史题号与调度顺序，保留前 200 步日志，从第 201 步继续。**恢复的是模型权重和抽题进度，优化器和随机数状态会重新初始化**，结果可能与连续训练不同。
+
+```bash
+GRPO_RESUME_FROM="$MT/grpo/step-200" bash b200/run.sh grpo "$MT/sft" multitq "$MT/grpo-continued"
+```
+
+可选的 `GRPO_FULL_POOL=1` 对应 Python 的 `--full-pool`，按 `strict/grpo_plan.json` 的题数上限取完整批次。16 题一批时，MultiTQ 为 7,827 步、125,232 题，CRON 为 914 步、14,624 题。复现旧版单题调度上限可同时设置 `GRPO_BATCH_SIZE=1`，分别抽 125,244 和 14,628 题。常规实验沿用默认的 `GRPO_FULL_POOL=0`。
 
 ## 训练参数和资源
 
 - 本版默认使用全参数 BF16，优化器维护 FP32 主权重。SFT 默认 1 轮，8 次梯度累积。每轮只监督 assistant 的思考摘要和动作，系统提示、用户问题、图状态与证据均被掩码。
-- GRPO 策略全参更新，计算 KL 使用冻结的同源 SFT 参考模型。每组 8 条轨迹，每条最多 10 轮。前 40% 只抽困难题，余下按 7 比 3 抽困难和简单题。跨阶段按同一语料的题号无放回采样。组内奖励相同时不更新参数。
-- 本版候选题池为 MultiTQ 385,292 道、CRON 14,838 道。表中抽题量来自审计锁定的 `strict/grpo_plan.json`。没有扩容计划的历史包默认每套 300 步。在线轨迹量是计划值，训练结束后可从各自的 `training.jsonl` 统计实际更新。
-- 默认完整计划较长。当前入口在整次 GRPO 完成后保存模型。先估算目标机吞吐、作业时限和磁盘空间。可用 `GRPO_STEPS=300 bash b200/run.sh grpo "$MT/sft" multitq "$MT/grpo-short"` 跑较短的独立实验。临时调小步数会改变实验规模，请记录实际值。
+- GRPO 策略全参更新，计算 KL 使用冻结的同源 SFT 参考模型。每题 8 条轨迹，每条最多 10 轮。默认每步 16 题、共 500 步，每 100 步保存完整权重。
+- 本版候选题池为 MultiTQ 385,292 道、CRON 14,838 道，每套默认各抽 8,000 道。旧版未扩容的 CRON 题表容量不足，需使用新版完整包。在线轨迹量为计划值，训练结束后可从各自的 `training.jsonl` 统计实际更新。
 - 每个语料都要保留 SFT 和 GRPO 两套检查点。GPU 用于模型计算及 E5 词表建索引，在线查询与 FAISS 检索在 CPU 进行。默认 `DEVICE=cuda:0`，使用作业分配的可见设备编号。
 
 ## 对照实验和常见问题

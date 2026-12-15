@@ -19,6 +19,8 @@
     "last_finite": "2015-12-31",
     "questions": {
       "scored": 54584,
+      "null_answers": 0,
+      "unlabeled": 0,
       "Multiple": 15720,
       "Single": 38864,
       "multiple_answers": 17220,
@@ -78,11 +80,12 @@
     "first_finite": "0001-01-01",
     "last_finite": "9500-01-01",
     "questions": {
-      "scored": 8146,
+      "scored": 8344,
       "simple": 2400,
-      "medium": 2651,
-      "unlabeled": 198,
-      "complex": 3095
+      "medium": 2751,
+      "null_answers": 198,
+      "unlabeled": 0,
+      "complex": 3193
     },
     "hints": {
       "relation_duration/sum/medium": "N years, N months, N days, N hours, N minutes, N seconds",
@@ -207,11 +210,12 @@
     "first_finite": "0017-01-10",
     "last_finite": "3018-03-23",
     "questions": {
-      "scored": 14541,
+      "scored": 14621,
       "simple": 5994,
-      "complex": 3250,
-      "unlabeled": 80,
-      "medium": 5297
+      "complex": 3297,
+      "null_answers": 80,
+      "unlabeled": 0,
+      "medium": 5330
     },
     "hints": {
       "timestamp_end": "YYYY-MM-DD or open time labels for unbounded intervals",

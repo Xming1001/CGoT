@@ -113,6 +113,54 @@ class BaseCompatibility(unittest.TestCase):
         self.assertGreater(adv[-1], adv[0])
         self.assertEqual(group_advantages([1.] * 8), [0.] * 8)
 
+    def test_sixteen_groups_one_update_and_equal_question_weight(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from bi_layer_agent import train_grpo
+        from bi_layer_agent.rollout import Turn
+
+        class Actor(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scores = torch.nn.Parameter(torch.zeros(18, 4))
+                self.device = torch.device("cpu")
+
+            def forward(self, input_ids, use_cache, logits_to_keep):
+                return SimpleNamespace(logits=self.scores[input_ids[:, -logits_to_keep:]])
+
+        actor = Actor()
+        optimizer = torch.optim.SGD(actor.parameters(), lr=1.)
+        groups = []
+        for i in range(16):
+            # The last two questions have constant rewards. Offsets differ across
+            # the other groups, while the within-question reward pattern is identical.
+            rewards = [float(10 * i + (j % 2 if i < 14 else 0)) for j in range(8)]
+            episodes = [SimpleNamespace(samples=[Turn("test", [1, i + 1], [j % 2])] * (1 + (i+j) % 3))
+                        for j in range(8)]
+            groups.append((episodes, rewards))
+        with patch.object(train_grpo, "group_advantages", wraps=train_grpo.group_advantages) as advantage, \
+                patch.object(optimizer, "step", wraps=optimizer.step) as step, \
+                patch("torch.nn.utils.clip_grad_norm_", wraps=torch.nn.utils.clip_grad_norm_) as clip:
+            result = train_grpo.update_batch(actor, optimizer, groups, beta=0.)
+            self.assertEqual([c.args[0] for c in advantage.call_args_list], [r for _, r in groups])
+            self.assertEqual(result["active_questions"], 14)
+            self.assertTrue(result["updated"])
+            step.assert_called_once()
+            clip.assert_called_once()
+            self.assertEqual(clip.call_args.args[1], 1.0)
+            # Uniform logits and balanced binary rewards give +/- A / (2 * active).
+            magnitude = train_grpo.group_advantages(groups[0][1])[1] / (2 * 14)
+            expected = torch.zeros_like(actor.scores)
+            expected[1:15, 0] = -magnitude
+            expected[1:15, 1] = magnitude
+            torch.testing.assert_close(actor.scores, expected)
+            skipped = train_grpo.update_batch(actor, optimizer, [(e, [1.] * 8) for e, _ in groups], beta=0.)
+            self.assertEqual(skipped, {"active_questions": 0, "updated": False, "loss": 0.0})
+            step.assert_called_once()
+            clip.assert_called_once()
+            torch.testing.assert_close(actor.scores, expected)
+
     def test_frozen_reference_has_no_gradients_in_full_grpo(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -179,11 +227,11 @@ class ScheduleTests(unittest.TestCase):
                 files[str(path.relative_to(root))] = fingerprint(path)
             save_json(root / "zero_leakage_audit.json", {
                 "status": "passed", "scope": "final", "strict_only": True, "files": files})
-            plan = schedule(root, "cron", 15, 42)
+            plan = schedule(root, "cron", 15, 42, batch_size=1)
             self.assertEqual([stage for stage, _ in plan], [1]*6+[2]*9)
             self.assertEqual(len({q.qid for _, q in plan}), 15)
             self.assertTrue(all(q.difficulty == "hard" for _, q in plan[:6]))
             self.assertEqual(sum(q.difficulty == "hard" for _, q in plan[6:]), 6)
             path.write_text("{}\n")
             with self.assertRaises(ValueError):
-                schedule(root,"cron",15,42)
+                schedule(root, "cron", 15, 42, batch_size=1)
