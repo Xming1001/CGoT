@@ -5,11 +5,11 @@ cd "$(dirname "$0")/.."
 python_bin="${PYTHON_BIN:-python}"
 "$python_bin" -B -m bi_layer_agent.zero_leakage_audit --final --verify-only
 "$python_bin" -B - <<'PY'
-import gzip, hashlib, io, json, os, tarfile
+import gzip, hashlib, io, json, os, tarfile, tempfile
 from pathlib import Path
 from bi_layer_agent.zero_leakage_audit import STAGE, TRAIN_FILES, SOURCES, read
-from bi_layer_agent.eval import TEST_MASKS, load_test_manifest
-from bi_layer_agent.datasets import BASE, CORPUS, DATA
+from bi_layer_agent.eval import load_test_manifest
+from bi_layer_agent.datasets import BASE, CORPUS, DATA, icews_test_info, paths
 from bi_layer_agent.rollout import E5
 
 root=Path.cwd()
@@ -24,6 +24,7 @@ destination.mkdir(parents=True,exist_ok=True)
 target=destination/("bilayer_b200.tar.gz" if mixed else "bilayer_b200.official.tar.gz")
 inventory_name="B200_FILES.json" if mixed else "B200_FILES.official.json"
 manifest={}
+metadata_dir = tempfile.TemporaryDirectory(prefix="bilayer-metadata-")
 def include(file, archive=None):
     file=Path(file)
     if not file.is_file():
@@ -33,6 +34,13 @@ def include(file, archive=None):
             item in key for item in (".env", ".requests", ".attempts", ".eligible", "/logs/", ".git/")):
         raise ValueError(f"Invalid or duplicate archive entry {key}")
     manifest[key]=file
+
+def portable_json(data, archive):
+    # Old private snapshots may contain the original mount paths. Keep IDs,
+    # hashes and every training lock intact, and omit host-specific locations.
+    path = Path(metadata_dir.name) / Path(archive).name
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
+    include(path, archive)
 pkg=root/"bi_layer_agent"
 for module in ("__init__", "schema", "datasets", "hybrid_engine", "bi_layer_graph", "bi_layer_env",
                "prompts", "reward", "rollout", "preflight", "clean_splits", "zero_leakage_audit",
@@ -40,18 +48,27 @@ for module in ("__init__", "schema", "datasets", "hybrid_engine", "bi_layer_grap
     include(pkg / f"{module}.py")
 include(pkg/"preflight.json")
 include(pkg/"PROMPT_BILAYER_AGENT.md")
-for fname in ("DESIGN.md","docs/bi_layer_agent_overview.jpg","b200/run.sh","b200/requirements.txt","b200/README.md"):
+for fname in ("DESIGN.md","docs/TimelineKGQA-LICENSE.md","docs/bi_layer_agent_overview.jpg",
+              "b200/run.sh","b200/requirements.txt","b200/README.md"):
     include(root/fname)
+include(root/"b200/README.md", "README.md")
 if mixed:
     include(pkg/"derived_cron.py")
-include(STAGE/"zero_leakage_audit.json","bi_layer_agent/runs/stage1/zero_leakage_audit.json")
+for physical in info["physical_files"].values():
+    physical.pop("resolved", None)
+portable_json(info,"bi_layer_agent/runs/stage1/zero_leakage_audit.json")
 for path in info["files"]:
     if not mixed and path.split("/")[0] in ("derived","with_no_answer"):
         raise RuntimeError("Derived file listed for an official-only package")
     include(STAGE/path,"bi_layer_agent/runs/stage1/"+path)
 for name in ("multitq","cron"):
-    load_test_manifest(name)
-    include(TEST_MASKS/f"{name}.historical.json",f"bi_layer_agent/runs/tempr1_clean/test/{name}.historical.json")
+    mask = load_test_manifest(name)
+    mask["source_files"] = {kind: Path(file).name for kind,file in mask["source_files"].items()}
+    portable_json(mask, f"bi_layer_agent/runs/tempr1_clean/test/{name}.historical.json")
+icews = icews_test_info()
+print("ICEWS OOD", json.dumps(icews), flush=True)
+for file in paths("icews", "test"):
+    include(file, "Temp-R1-vllm085/data/" + file.relative_to(DATA).as_posix())
 base=BASE
 for relative in set(TRAIN_FILES.values()) | {v for d in SOURCES.values() for v in d.values()}:
     include(DATA/relative,"Temp-R1-vllm085/data/"+relative)
@@ -97,7 +114,7 @@ target.with_suffix(".partial").replace(target)
 archive_sha=sha(target)
 (destination/inventory_name).write_text(json.dumps({"archive":target.name, "sha256":archive_sha,
     "default_sft":info["default_sft"], "rows":info["combined_sft" if mixed else "final_sft"]["rows"],
-    "bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
+    "icews":icews,"bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
 (destination/(target.name+".sha256")).write_text(f"{archive_sha}  {target.name}\n")
 print("Packaged", len(manifest), "files plus SHA256SUMS.", target.name, target.stat().st_size, archive_sha)
 PY

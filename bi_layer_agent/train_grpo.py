@@ -13,9 +13,9 @@ from .datasets import BASE, load_questions, load_facts, paths
 from .hybrid_engine import HybridEngine
 from .prompts import STUDENT_PROMPTS
 from .train_sft import build_optimizer
-from .zero_leakage_audit import STAGE, verify_lock
+from .zero_leakage_audit import GRPO_PLAN, STAGE, verify_lock
 from .reward import score
-from .rollout import LocalPolicy, common_args, load_model, rollout, prompt_variant
+from .rollout import LocalPolicy, check_checkpoint_dataset, common_args, load_model, rollout, prompt_variant
 
 
 def _verl():
@@ -109,6 +109,38 @@ def update_group(model, optimizer, episodes, rewards, *, temperature=1., clip=0.
     return {"loss": mean(losses), "updated": True}
 
 
+def stage_counts(steps, curriculum="reverse", stage="both"):
+    """Return first-stage hard, second-stage hard and second-stage easy counts."""
+    warmed = (steps * 2 // 5) if stage == "both" else (steps if stage == "1" else 0)
+    mixed = steps - warmed
+    hard = round(mixed * (0.5 if curriculum == "uniform" else 0.7))
+    return warmed, hard, mixed - hard
+
+
+def reverse_capacity(hard, easy):
+    """Largest no-replacement budget when S1 is exactly the hard subset of S2."""
+    lo, hi = 0, hard + easy
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        first, second, simple = stage_counts(mid)
+        if first + second <= hard and simple <= easy:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def default_steps(root, dataset, curriculum, stage):
+    # The original fixed Temp-R1 manifests keep their original 300-step schedule.
+    report = json.loads((root / "zero_leakage_audit.json").read_text())
+    if GRPO_PLAN not in report["files"] or curriculum != "reverse":
+        return 300
+    verify_lock(root, root / GRPO_PLAN, final=True)
+    steps = json.loads((root / GRPO_PLAN).read_text())["datasets"][dataset]["steps"]
+    first, _, _ = stage_counts(steps)
+    return {"1": first, "2": steps - first, "both": steps}[stage]
+
+
 def schedule(root, dataset, steps, seed, curriculum="reverse", stage="both", hints=None, exclude=()):
     """Read only the audited S1 and S2 manifests, sampling without replacement across stages."""
     if dataset not in ("cron", "multitq") or steps < 1:
@@ -117,9 +149,9 @@ def schedule(root, dataset, steps, seed, curriculum="reverse", stage="both", hin
         raise ValueError("Invalid curriculum stage")
     rng = random.Random(seed)
     used = set(exclude)
-    warmed = (steps * 2 // 5) if stage == "both" else (steps if stage == "1" else 0)
+    warmed, mixed_hard, mixed_easy = stage_counts(steps, curriculum, stage)
     result = []
-    for phase, count in ((1, warmed), (2, steps - warmed)):
+    for phase, count, hard in ((1, warmed, warmed), (2, mixed_hard + mixed_easy, mixed_hard)):
         if count == 0:
             continue
         path = root / "strict" / f"{dataset}.rl_s{phase}.jsonl"
@@ -132,11 +164,6 @@ def schedule(root, dataset, steps, seed, curriculum="reverse", stage="both", hin
             raise ValueError("Untrusted stage 1 has an easy question")
         for pool in choices.values():
             rng.shuffle(pool)
-        if curriculum == "uniform":
-            # The uniform ablation still cannot introduce unapproved questions.
-            hard = count if phase == 1 else round(count * 0.5)
-        else:
-            hard = count if phase == 1 else round(count * 0.7)
         requested = ["hard"] * hard + ["easy"] * (count - hard)
         rng.shuffle(requested)
         for kind in requested:
@@ -153,7 +180,7 @@ def schedule(root, dataset, steps, seed, curriculum="reverse", stage="both", hin
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     common_args(parser, training=True)
-    parser.add_argument("--steps", type=int, default=300)
+    parser.add_argument("--steps", type=int, help="Override the audited plan (legacy default: 300)")
     parser.add_argument("--group-size", "--group_size", type=int, choices=(6, 7, 8), default=8)
     parser.add_argument("--stage", choices=("both", "1", "2"), default="both")
     parser.add_argument("--curriculum", choices=("reverse", "uniform"), default="reverse")
@@ -171,6 +198,9 @@ def main():
     full = args.finetune == "full"
     if args.qa or args.dataset not in ("cron", "multitq"):
         parser.error("GRPO only accepts the audited strict stage manifests through --data-root")
+    origin = {} if args.check_data else check_checkpoint_dataset(args.adapter or args.model, args.dataset)
+    if args.steps is None:
+        args.steps = default_steps(args.data_root, args.dataset, args.curriculum, args.stage)
     if full and args.adapter:
         parser.error("Use --model for a full SFT checkpoint")
     if not full and not args.adapter:
@@ -192,10 +222,17 @@ def main():
                 used = {json.loads(line)["question_id"] for line in stream}
     curriculum = schedule(args.data_root, args.dataset, args.steps, args.seed, args.curriculum,
                           args.stage, hints, exclude=used)
+    summary = {"dataset": args.dataset, "questions": len(curriculum), "stages": dict(Counter(
+        f"{stage}/{q.difficulty}" for stage, q in curriculum)), "group_size": args.group_size,
+        "rollouts": len(curriculum) * args.group_size, "max_turns": args.max_turns}
     if args.check_data:
-        print(json.dumps({"questions": len(curriculum), "stages": dict(Counter(
-            f"{stage}/{q.difficulty}" for stage, q in curriculum)), "group_size": args.group_size,
-            "max_turns": args.max_turns}))
+        from .clean_splits import key
+        summary["unique_ids"] = len({q.qid for _, q in curriculum})
+        summary["unique_questions"] = len({key({"question": q.question}) for _, q in curriculum})
+        if not summary["unique_ids"] == summary["unique_questions"] == args.steps:
+            raise ValueError("Repeated ID or normalized question in GRPO schedule")
+    print(json.dumps(summary), flush=True)
+    if args.check_data:
         return
 
     import torch
@@ -239,7 +276,8 @@ def main():
     tokenizer.save_pretrained(args.output)
     (args.output / "bilayer.json").write_text(json.dumps({
         "training": args.finetune, "precision": str(model.dtype), "prompt_variant": variant,
-        "dataset": args.dataset, "stage": args.stage, "steps": args.steps,
+        "dataset": args.dataset, "sft_dataset": origin.get("sft_dataset"),
+        "stage": args.stage, "steps": args.steps,
         "group_size": args.group_size, "max_turns": args.max_turns}, indent=2) + "\n")
 
 

@@ -171,7 +171,9 @@ def main():
             parser.error("Use the audited official validation subset of Dev600 for model selection")
         verify_lock(args.data_root, validation)
         args.qa = validation
-    if not args.calibration and args.dataset in TEST_SIZES:
+    # OOD evaluation must work from the test graph and QA alone. No runtime
+    # calibration on target training labels or test answers.
+    if not args.calibration:
         args.calibration = Path(__file__).with_name("preflight.json")
     if args.build_test_manifest:
         manifest = historical_manifest(args.dataset)

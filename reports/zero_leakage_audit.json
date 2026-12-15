@@ -1,6 +1,6 @@
 {
   "artifact": "summary_only",
-  "snapshot": "with_no_answer_1756",
+  "snapshot": "with_no_answer_1756_rl_expanded",
   "usable_as_training_lock": false,
   "status": "passed",
   "scope": "final",
@@ -32,14 +32,14 @@
       "no_answer": 0
     },
     "cron.rl_s1.jsonl": {
-      "rows": 355,
-      "physical_train": 355,
+      "rows": 11995,
+      "physical_train": 11995,
       "duplicates": 0,
       "no_answer": 0
     },
     "cron.rl_s2.jsonl": {
-      "rows": 746,
-      "physical_train": 746,
+      "rows": 14838,
+      "physical_train": 14838,
       "duplicates": 0,
       "no_answer": 0
     },
@@ -51,9 +51,9 @@
   },
   "cross_stage_shared": {
     "multitq": 102700,
-    "cron": 32
+    "cron": 11995
   },
-  "grpo_union": 386361,
+  "grpo_union": 400130,
   "excluded": {
     "sft": 79,
     "rl_s1": 45,
@@ -149,5 +149,31 @@
   "release_sha256": {
     "sft/with_no_answer/sft.standard.jsonl": "a1b291f4ff8f58fc6a7e66cf5bb403af10280fcf3ef8f184be215f7530b1023e",
     "sft/with_no_answer/sft.compact.jsonl": "3335dfa161bd4ac4bf5569acaf66202b648eddd66aad24303d53c0b8866e43ea"
+  },
+  "grpo_schedule": {
+    "multitq": {
+      "unique": 385292,
+      "hard": 102700,
+      "easy": 282592,
+      "steps": 125244,
+      "stage1_hard": 50097,
+      "stage2_hard": 52603,
+      "stage2_easy": 22544,
+      "group_size": 8,
+      "rollouts": 1001952,
+      "unused": 260048
+    },
+    "cron": {
+      "unique": 14838,
+      "hard": 11995,
+      "easy": 2843,
+      "steps": 14628,
+      "stage1_hard": 5851,
+      "stage2_hard": 6144,
+      "stage2_easy": 2633,
+      "group_size": 8,
+      "rollouts": 117024,
+      "unused": 210
+    }
   }
 }

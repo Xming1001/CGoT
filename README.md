@@ -1,5 +1,147 @@
 # BiLayer-R1
 
+> [!IMPORTANT]
+> **直接训练和评测需要完整迁移包 `bilayer_b200.tar.gz`、同名 `.sha256` 校验文件和本地 Qwen3-4B-Instruct-2507 基座。** 请向项目维护者索取本次含 ICEWS 的迁移包。仅克隆 GitHub 仓库无法直接开训。公开仓库提供源码和两份 SFT 对话，完整包另含审计锁、GRPO 题池、三套图谱、评测数据、E5 和所需的 `verl` 代码。基座权重需自行准备。
+>
+> **运行目录**为解压后的 `bilayer_b200/`。**模型推荐位置**为 `bilayer_b200/models/Qwen3-4B-Instruct-2507/`。**原始问答数据**在 `bilayer_b200/Temp-R1-vllm085/data/`，**实际训练题表**在 `bilayer_b200/bi_layer_agent/runs/stage1/`。
+
+## 合作者快速开始
+
+两条链路分别从同一份原始基座起步，独立保存完整权重。
+
+| 训练链路 | SFT 对话 / 监督动作 | GRPO 默认抽题 / 在线轨迹 | 最终评测 |
+|---|---:|---:|---|
+| MultiTQ → MultiTQ | 805 / 4,758 | 125,244 / 1,001,952 | 用 MultiTQ 检查点测 MultiTQ |
+| CRON → CRON | 951 / 5,368 | 14,628 / 117,024 | 同一个 CRON 检查点测 CRON 域内和 ICEWS 域外 |
+
+CRON 的 951 条含 880 条官方原题和 71 条审核通过的派生拒答。ICEWS 只用于域外测试，不参加 SFT、GRPO 或选模。两套 GRPO 均在线采样，无需调教师 API 或提前生成轨迹。
+
+### 1. 解压、放置模型和安装环境
+
+在存放压缩包及其校验文件的目录执行，使用空的解压位置。以下命令适用于 Bash 和 Python 3.10 或 3.11。训练和评测命令请在已经分配的 B200 作业或容器中执行。
+
+```bash
+set -euo pipefail
+sha256sum --check bilayer_b200.tar.gz.sha256
+tar -xzf bilayer_b200.tar.gz
+cd bilayer_b200
+```
+
+把完整的 Hugging Face 格式模型目录复制或链接到 `models/Qwen3-4B-Instruct-2507/`，与包内的 `models/e5-base-v2/` 并列。目录内应直接可见 `config.json`、`tokenizer.json`、`tokenizer_config.json`、`model.safetensors.index.json` 和索引列出的所有权重分片。若已有模型，直接把下面的 `BASE` 改成该模型目录的绝对路径，无需复制。不要把模型放到 `data/`。
+
+```bash
+BASE="$PWD/models/Qwen3-4B-Instruct-2507"
+RUN="$PWD/checkpoints/qwen3-4b-independent"
+MT="$RUN/multitq"
+CR="$RUN/cron"
+mkdir -p "$MT" "$CR"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r b200/requirements.txt
+export PYTHON_BIN="$(command -v python)"
+export SFT_SOURCE=auto PROMPT_VARIANT=standard
+unset GRPO_STEPS
+bash b200/run.sh check "$BASE"
+```
+
+使用已有的 B200 环境时可跳过新建虚拟环境和重装 PyTorch。安装命令参见 [PyTorch 官方版本表](https://pytorch.org/get-started/previous-versions/)。`check` 核对文件哈希、来源与交集、SFT 分组、GRPO 无放回抽题、模型分片、分词器、测试集和 ICEWS 图谱，不训练模型。请在同一个 Bash 会话中继续，分作业时要重新激活环境并设置上述路径变量。
+
+### 2. 独立训练和测试 MultiTQ
+
+```bash
+bash b200/run.sh sft  "$BASE"    multitq "$MT/sft"
+bash b200/run.sh dev  "$MT/sft"  multitq "$MT/dev-sft"
+bash b200/run.sh grpo "$MT/sft"  multitq "$MT/grpo"
+bash b200/run.sh dev  "$MT/grpo" multitq "$MT/dev-grpo"
+bash b200/run.sh test "$MT/grpo" multitq "$MT/test-multitq"
+```
+
+### 3. 独立训练 CRON，测试 CRON 和 ICEWS
+
+```bash
+bash b200/run.sh sft  "$BASE"    cron  "$CR/sft"
+bash b200/run.sh dev  "$CR/sft"  cron  "$CR/dev-sft"
+bash b200/run.sh grpo "$CR/sft"  cron  "$CR/grpo"
+bash b200/run.sh dev  "$CR/grpo" cron  "$CR/dev-grpo"
+bash b200/run.sh test "$CR/grpo" cron  "$CR/test-cron"
+bash b200/run.sh test "$CR/grpo" icews "$CR/test-icews"
+```
+
+示例固定使用各自 GRPO 检查点。若按验证集选模，先比较同一语料的 `dev-sft/report.json` 和 `dev-grpo/report.json`，再固定最终检查点。CRON 两次测试使用同一权重，禁止用 ICEWS 结果反向选模。每次新实验请更换 `RUN`，避免覆盖已有结果。
+
+## 迁移包的文件结构
+
+下列路径均相对解压目录。包内已放好 `data/`、`corpus/`、训练清单和检索器，接手人只需补齐基座。图中的星号表示实际文件名的一部分或者版本后缀。
+
+```text
+bilayer_b200/
+├── README.md
+├── SHA256SUMS
+├── b200/{run.sh,requirements.txt,README.md}
+├── models/
+│   ├── Qwen3-4B-Instruct-2507/                 # 自备基座，两个 SFT 都从这里开始
+│   └── e5-base-v2/                             # 已打包的词表检索器
+├── bi_layer_agent/
+│   ├── train_sft.py, train_grpo.py, eval.py    # 训练与评测入口
+│   ├── preflight.json                           # 冻结的格式提示
+│   └── runs/
+│       ├── stage1/
+│       │   ├── zero_leakage_audit.json          # 完整的文件锁和物理来源审计
+│       │   ├── with_no_answer/sft.{standard,compact}.jsonl
+│       │   ├── strict/
+│       │   │   ├── sft.{standard,compact}.jsonl # 纯官方 SFT 对照
+│       │   │   ├── {multitq,cron}.sft.jsonl     # 官方 SFT 来源题表
+│       │   │   ├── {multitq,cron}.rl_s{1,2}.jsonl
+│       │   │   └── grpo_plan.json               # 扩容版的分阶段抽题计划
+│       │   ├── derived/                         # 拒答父记录、证明和回执
+│       │   └── dev600.jsonl, multitq.dev.jsonl, cron.dev.jsonl
+│       └── tempr1_clean/test/{multitq,cron}.historical.json
+├── Temp-R1-vllm085/
+│   ├── data/
+│   │   ├── MultiTQ/{train_MULTITQ.json,dev.json,test.json}
+│   │   └── TimelineKGQA/
+│   │       ├── unified_kg_cron_questions_train.json
+│   │       ├── unified_kg_cron_questions_all.json
+│   │       ├── test_cron_questions.json
+│   │       └── icews-actor-official-*/
+│   │           ├── unified_kg_icews_actor.csv
+│   │           └── test_icews_actor_questions.json
+│   ├── corpus/{full_kg.jsonl,unified_kg_cron.csv}
+│   └── verl/                                     # GRPO 损失依赖
+└── checkpoints/qwen3-4b-independent/             # 运行后出现
+    ├── multitq/{sft,dev-sft,grpo,dev-grpo,test-multitq}/
+    └── cron/{sft,dev-sft,grpo,dev-grpo,test-cron,test-icews}/
+```
+
+### 哪些文件用于训练、验证和测试
+
+| 用途 | MultiTQ | CRON | ICEWS |
+|---|---|---|---|
+| 官方训练来源核验 | `MultiTQ/train_MULTITQ.json` | `TimelineKGQA/unified_kg_cron_questions_train.json` | 不参与 |
+| SFT 更新 | `with_no_answer/sft.standard.jsonl` 中的 `multitq` | 同一完整文件中的 `cron`，含派生拒答 | 不参与 |
+| 在线 GRPO 更新 | `strict/multitq.rl_s1.jsonl` 和 `multitq.rl_s2.jsonl` | `strict/cron.rl_s1.jsonl` 和 `cron.rl_s2.jsonl` | 不参与 |
+| 检索图谱 | `corpus/full_kg.jsonl` | `corpus/unified_kg_cron.csv` | `icews-actor-official-*/unified_kg_icews_actor.csv` |
+| 验证选模 | `multitq.dev.jsonl`，取自 `MultiTQ/dev.json` | `cron.dev.jsonl`，取自 `unified_kg_cron_questions_all.json` 的 validation 划分 | 不参与 |
+| 最终测试 | `MultiTQ/test.json` | `TimelineKGQA/test_cron_questions.json` | `icews-actor-official-*/test_icews_actor_questions.json` |
+
+`dev600.jsonl` 合并了两套各 300 道的验证题，只用于验证。SFT 训练前先核验整份文件的 SHA-256 和来源，再按 `dataset` 在内存筛选。不要手工拆分 JSONL 或改动审计锁。两份提示词只选其一。SFT 的第三个参数可用 `all` 复现联合训练，省略时也默认 `all`。独立实验必须分别写 `multitq` 和 `cron`。
+
+### 输出与测试口径
+
+每个 SFT 和 GRPO 目录保存完整模型、分词器与 `bilayer.json`。SFT 的 `sft_dataset`、`sft_rows`、`sft_actions` 记录选择范围和每轮训练规模，`trained_rows` 与 `trained_actions` 为跨 epoch 实际累计值。GRPO 的 `training.jsonl` 记录每组奖励及是否更新。每次评测写入独立的 `report.json` 和 `predictions.jsonl`。
+
+| 测试 | 原始记录 | 可计分 | Clean Test | 报告字段 |
+|---|---:|---:|---:|---|
+| MultiTQ 域内 | 54,584 | 54,584 | 54,583 | `test_views.official`、`test_views.clean` |
+| CRON 域内 | 8,344 | 8,146 | 7,981 | `test_views.official`、`test_views.clean` |
+| ICEWS 域外 | 14,621 | 14,541 | 不适用 | `domain=ood`、`summary.overall` |
+
+域内双口径复用相同预测，历史重题清单仅用于划分统计。ICEWS 使用 108,005 条图谱事实，跳过 80 条缺少答案的记录。程序从 `preflight.json` 加载既有格式提示，评测时无需提供 ICEWS 训练题或单独的实体映射表。
+
+## 项目与源码仓库
+
 用双层证据图回答时序知识图谱问题。模型把问题拆成查询边，向图谱检索事实，绑定证据并修正查询，再根据时间关系给出答案。结构层保留实体和关系，时间线层记录同一事实的多段时间、交集、间隔与顺序。
 
 ![双层证据图及 SFT、GRPO 训练流程](docs/bi_layer_agent_overview.jpg)
@@ -25,7 +167,7 @@ python -B -m scripts.check_release --head
 
 原始语料、GRPO 题池、其他 SFT 版本、完整审计锁、请求日志、模型权重和迁移包均不在当前发布清单内。公开 JSONL 可以独立读取。使用本仓库的严格训练入口时，还须按下文准备通过终审的完整实验目录或对应迁移包。[报告口径](reports/README.md)区分原生题与派生题。
 
-## 目录
+## GitHub 源码目录
 
 | 路径 | 用途 |
 |---|---|
@@ -39,9 +181,9 @@ python -B -m scripts.check_release --head
 | `b200/` | 打包、校验、全参训练和评测入口 |
 | `reports/` | 聚合统计。真实审计锁随相应私有数据生成 |
 
-## 安装
+## 从源码准备实验数据（维护者）
 
-以下命令均从仓库根目录执行。建议使用 Python 3.10 或 3.11。先安装与目标 GPU 和驱动匹配的 PyTorch，B200 的安装示例见[部署文档](b200/README.md)。完整训练依赖与本实验一致的 Temp-R1 复现工程，其中包含 `verl` 和用于重建原题池的 `search_r1`。
+已有完整迁移包的合作者可跳过下文的题池重建、合成与打包。以下命令均从 GitHub 源码仓库根目录执行。建议使用 Python 3.10 或 3.11。先安装与目标 GPU 和驱动匹配的 PyTorch，B200 的安装示例见[部署文档](b200/README.md)。完整训练依赖与本实验一致的 Temp-R1 复现工程，其中包含 `verl` 和用于重建原题池的 `search_r1`。
 
 ```bash
 python -m venv .venv
@@ -71,7 +213,7 @@ Temp-R1-vllm085/
 └── LICENSE
 ```
 
-可选的 ICEWS 外域评测从 `data/TimelineKGQA/icews-actor-official-*/` 读取 `unified_kg_icews_actor.csv`、`unified_kg_icews_actor_questions_all.json` 和 `test_icews_actor_questions.json`。只装 MultiTQ 和 CRON 时按数据集分别执行预检。
+完整打包需要 `data/TimelineKGQA/icews-actor-official-*/` 中的 `unified_kg_icews_actor.csv` 和 `test_icews_actor_questions.json`。仅在重新校准 ICEWS 格式提示时需要额外的 `unified_kg_icews_actor_questions_all.json`。
 
 ```bash
 export BILAYER_TEMPR1="$PWD/Temp-R1-vllm085"
@@ -91,6 +233,7 @@ done
 | `BILAYER_TEMPR1` | 外部复现工程根目录，默认仓库下的 `Temp-R1-vllm085/` |
 | `BILAYER_DATA`、`BILAYER_CORPUS` | 独立覆盖工程中的 `data/` 与 `corpus/`，可直接指向已有数据 |
 | `BILAYER_RUNS` | 生成对齐表、审计、账本与训练集的根目录，建议为新实验使用空目录 |
+| `BILAYER_STAGE_DIR` | 可指定已经终审的运行目录，默认是 `$BILAYER_RUNS/stage1`。扩容版使用该目录内的 `rl_expanded/` |
 | `BILAYER_TEST_MASKS` | 历史重题清单目录，默认为 `$BILAYER_RUNS/tempr1_clean/test` |
 | `BILAYER_MODEL`、`BILAYER_E5` | 采样计长的学生分词器所在目录及 E5 本地权重目录。模型推理也支持 `--model` 和 `--e5` |
 | `PYTHON_BIN`、`BILAYER_WORKERS`、`BILAYER_RETRIEVER_DEVICE` | 作业 Python 解释器、并发量与 E5 建索引设备，查询留在 CPU |
@@ -155,30 +298,19 @@ python -B -m bi_layer_agent.zero_leakage_audit --final --verify-only
 
 标准版与精简版各自包含相同题目。每轮有非空 `<think>` 与单个动作，仅 assistant 部分参与监督。正式含拒答版已经包含全部纯官方轨迹，不要再拼接训练。工程目录下的 `RETENTION.md`、`zero_leakage_audit.json` 和 `B200_FILES*.json` 记录本次真实运行结果。可以用 `bash b200/pack.sh` 从已完成终审的目录单独重新打包。
 
-## 在 B200 上执行 SFT、GRPO 和评测
+### 从已终审的含拒答版扩展 GRPO 并交付
 
-仅把迁移包和同名 SHA-256 校验文件通过授权渠道传到目标机。基础模型权重由目标机提供。下面使用本仓库脚本生成的含拒答版，纯官方包改用 `bilayer_b200.official.tar.gz`。每个包单独解压到空目录。
+原对齐版 CRON 保留 Temp-R1 实际抽到的 1,069 道合规题。此次交付保留这些题，并从物理 train 中扩展到 14,838 道。下列命令只在尚未建立扩容题池时执行一次，使用全新目录，保留原对照版本。
 
 ```bash
-ARCHIVE=bilayer_b200.tar.gz
-sha256sum --check "$ARCHIVE.sha256"
-tar -xzf "$ARCHIVE"
-cd bilayer_b200
-BASE="$MODEL_DIR"
-RUN="$PWD/checkpoints/experiment"
-bash b200/run.sh check "$BASE"
-bash b200/run.sh sft "$BASE" cron "$RUN/sft"
-for d in multitq cron; do
-    bash b200/run.sh grpo "$RUN/sft" "$d" "$RUN/grpo-$d"
-    bash b200/run.sh dev "$RUN/grpo-$d" "$d" "$RUN/dev-$d"
-done
-# 在 Dev600 完成选模后，对选中的检查点各执行一次测试
-for d in multitq cron; do
-    bash b200/run.sh test "$RUN/grpo-$d" "$d" "$RUN/test-$d"
-done
+python -B -m bi_layer_agent.zero_leakage_audit --expand-grpo-from "$BILAYER_RUNS/stage1" \
+    --root "$BILAYER_RUNS/stage1/rl_expanded"
+export BILAYER_STAGE_DIR="$BILAYER_RUNS/stage1/rl_expanded"
+export BILAYER_PACKAGE_DIR="$PWD/outputs/b200"
+bash b200/pack.sh
 ```
 
-`MODEL_DIR` 指向本地完整基座。默认全参数 BF16，GRPO 组大小 8，最多 10 轮。SFT 的第三个参数不筛选训练语料。纯官方对照使用 `SFT_SOURCE=official`，精简提示词用 `PROMPT_VARIANT=compact`。Test 复用同一批模型输出，同时报告完整可计分集合和剔除旧重题后的 Clean Test。参见 [B200 文档](b200/README.md)。
+已有扩容题池时从设置 `BILAYER_STAGE_DIR` 开始。完整包包含冻结的题表、测试清单和图谱。具体参数、检查点及交付清单见 [B200 运行说明](b200/README.md)。
 
 ## 本地检查与分发
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from .schema import ReversedInterval, TemporalFact, parse_span
 
 ROOT = Path(__file__).resolve().parents[1]
-# Read external corpora in place. The repository contains no questions or checkpoints.
+# External corpora or the self-contained B200 bundle.
 BASE = Path(os.environ.get("BILAYER_TEMPR1", ROOT / "Temp-R1-vllm085")).expanduser().resolve()
 DATA = Path(os.environ.get("BILAYER_DATA", BASE / "data")).expanduser().resolve()
 CORPUS = Path(os.environ.get("BILAYER_CORPUS", BASE / "corpus")).expanduser().resolve()
@@ -32,7 +32,10 @@ def paths(dataset, split):
         return CORPUS / "unified_kg_cron.csv", TIMELINE / (name.get(
             split, "unified_kg_cron_questions_all") + ".json")
     if dataset == "icews":
-        source, = TIMELINE.glob("icews-actor-official-*")
+        sources = sorted(p for p in TIMELINE.glob("icews-actor-official-*") if p.is_dir())
+        if len(sources) != 1:
+            raise ValueError(f"Expected one icews-actor-official-* directory in {TIMELINE}, found {len(sources)}")
+        source = sources[0]
         name = ("test_icews_actor_questions" if split == "test"
                 else "unified_kg_icews_actor_questions_all")
         return source / "unified_kg_icews_actor.csv", source / (name + ".json")
@@ -112,6 +115,28 @@ def answer_list(row):
     if not isinstance(labels, list):
         labels = [labels]
     return [str(a) for a in labels if a is not None]
+
+
+def icews_test_info():
+    """Validate the exact offline OOD inputs and report both test denominators."""
+    kg, qa = paths("icews", "test")
+    for path in (kg, qa):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing ICEWS test input: {path}")
+    facts = sum(1 for _ in load_facts(kg))
+    seen = set()
+    scored = 0
+    for row in rows(qa):
+        qid = str(row.get("id"))
+        if (row.get("split", "test") != "test" or qid == "None" or qid in seen
+                or not row.get("question", "").strip()):
+            raise ValueError("ICEWS requires unique test IDs and nonempty questions")
+        seen.add(qid)
+        scored += bool(answer_list(row))
+    if not facts or not scored:
+        raise ValueError("Empty ICEWS graph or no scorable test questions")
+    return {"dataset": "icews", "split": "test", "facts": facts, "raw": len(seen),
+            "scored": scored, "unlabeled": len(seen) - scored}
 
 
 def format_key(row):

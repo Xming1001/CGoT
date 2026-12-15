@@ -5,25 +5,36 @@ umask 077
 cd "$(dirname "$0")/.."
 # A transferred package is self-contained. Ignore paths from the source cluster.
 if [[ -e SHA256SUMS ]]; then
-    unset BILAYER_TEMPR1 BILAYER_DATA BILAYER_CORPUS BILAYER_RUNS BILAYER_TEST_MASKS BILAYER_E5
+    unset BILAYER_TEMPR1 BILAYER_DATA BILAYER_CORPUS BILAYER_RUNS BILAYER_STAGE_DIR BILAYER_TEST_MASKS BILAYER_E5
 fi
-root="${BILAYER_RUNS:-$PWD/bi_layer_agent/runs}/stage1"
+root="${BILAYER_STAGE_DIR:-${BILAYER_RUNS:-$PWD/bi_layer_agent/runs}/stage1}"
 export PYTHONPATH="$PWD:${BILAYER_TEMPR1:-$PWD/Temp-R1-vllm085}${PYTHONPATH:+:$PYTHONPATH}"
 export BILAYER_E5="${BILAYER_E5:-$PWD/models/e5-base-v2}"
 export TOKENIZERS_PARALLELISM=false
 python_bin="${PYTHON_BIN:-python}"
 mode="${1:-check}"
 model="${2:-}"
-dataset="${3:-cron}"
+dataset="${3:-}"
+case "$mode" in
+    check|sft) dataset="${dataset:-all}" ;;
+    grpo|dev|test) dataset="${dataset:-cron}" ;;
+    *) echo 'Use check, sft, grpo, dev or test' >&2; exit 2 ;;
+esac
+case "$mode/$dataset" in
+    */multitq|*/cron|sft/all|check/all|test/icews) ;;
+    *) echo "Invalid mode/dataset $mode/$dataset. Use multitq or cron, all for SFT, icews for test only." >&2; exit 2 ;;
+esac
 out="${4:-$PWD/checkpoints}"
 variant="${PROMPT_VARIANT:-standard}"
-steps="${GRPO_STEPS:-300}"
+step_args=()
+if [[ -n "${GRPO_STEPS:-}" ]]; then step_args=(--steps "$GRPO_STEPS"); fi
 device="${DEVICE:-cuda:0}"
 case "$variant" in standard|compact) ;; *) echo 'Choose standard or compact' >&2; exit 2;; esac
-case "$dataset" in cron|multitq) ;; *) echo 'Choose cron or multitq' >&2; exit 2;; esac
 if [[ -e SHA256SUMS ]]; then sha256sum --quiet --check SHA256SUMS; fi
-test -f "$root/zero_leakage_audit.json"
-test -f "$BILAYER_E5/config.json"
+if [[ ! -f "$root/zero_leakage_audit.json" || ! -f "$BILAYER_E5/config.json" ]]; then
+    echo 'Missing audited run or E5. Extract bilayer_b200.tar.gz and run from bilayer_b200/.' >&2
+    exit 2
+fi
 default_source=$("$python_bin" -B -c 'import sys,json; print(json.load(open(sys.argv[1]))["default_sft"])' "$root/zero_leakage_audit.json")
 case "$default_source" in
     strict) tracks=(strict) ;;
@@ -39,22 +50,26 @@ case "${SFT_SOURCE:-auto}" in
     *) echo 'Choose SFT_SOURCE=official or with_no_answer' >&2; exit 2 ;;
 esac
 sft_data="$root/$source_dir/sft.$variant.jsonl"
-printf 'SFT selection %s\n' "$sft_data"
+if [[ "$mode" == sft ]]; then printf 'SFT dataset=%s file=%s\n' "$dataset" "$sft_data"; fi
 
 if [[ "$mode" == check ]]; then
     "$python_bin" -B -m bi_layer_agent.zero_leakage_audit --final --verify-only
     for track in "${tracks[@]}"; do
         for prompt in standard compact; do
-            "$python_bin" -B -m bi_layer_agent.train_sft --data "$root/$track/sft.$prompt.jsonl" \
-                --output "$out" --check-data
+            for selection in all multitq cron; do
+                "$python_bin" -B -m bi_layer_agent.train_sft --data "$root/$track/sft.$prompt.jsonl" \
+                    --dataset "$selection" --output "$out" --check-data
+            done
         done
     done
     for task in cron multitq; do
         "$python_bin" -B -m bi_layer_agent.train_grpo --dataset "$task" --data-root "$root" \
-            --output "$out" --check-data --group_size 8 --max_turns 10 --steps "$steps"
+            --output "$out" --check-data --group_size 8 --max_turns 10 "${step_args[@]}"
     done
     "$python_bin" -B - "$model" "$default_source" <<'PY'
-import sys
+import json, sys
+from pathlib import Path
+from bi_layer_agent.datasets import icews_test_info
 from bi_layer_agent.eval import load_test_manifest
 from bi_layer_agent.train_grpo import group_advantages
 from bi_layer_agent.train_sft import masked_turns
@@ -64,9 +79,24 @@ from transformers import AutoTokenizer
 for name in ("cron","multitq"):
     info = load_test_manifest(name)
     print(name, "official/clean scorable", info["scored"], info["clean_scored"])
+print("ICEWS OOD", json.dumps(icews_test_info()), flush=True)
 assert len(group_advantages([0.0]*4+[1.0]*4)) == 8
 if sys.argv[1]:
-    tok = configure_tokenizer(AutoTokenizer.from_pretrained(sys.argv[1]))
+    base = Path(sys.argv[1])
+    if not (base / "config.json").is_file():
+        raise FileNotFoundError(f"Missing local model config in {base}")
+    for ext in ("model.safetensors", "pytorch_model.bin"):
+        index = base / (ext + ".index.json")
+        if index.is_file():
+            parts = set(json.loads(index.read_text())["weight_map"].values())
+            if not parts or any(not (base / part).is_file() for part in parts):
+                raise FileNotFoundError(f"Incomplete local model shards in {base}")
+            break
+        if (base / ext).is_file():
+            break
+    else:
+        raise FileNotFoundError(f"No local model weights in {base}")
+    tok = configure_tokenizer(AutoTokenizer.from_pretrained(base, local_files_only=True))
     sources = ("strict","derived") if sys.argv[2] == "with_no_answer" else ("strict",)
     for source in sources:
         for variant in ("standard","compact"):
@@ -79,10 +109,12 @@ if sys.argv[1]:
 PY
     exit 0
 fi
-case "$mode" in sft|grpo|dev|test) ;; *) echo 'Use check, sft, grpo, dev or test' >&2; exit 2;; esac
 test -n "$model" || { echo 'Supply a base or full checkpoint path as the second argument' >&2; exit 2; }
-"$python_bin" -B - "$device" <<'PY'
-import sys,torch
+"$python_bin" -B - "$device" "$mode" "$dataset" "$model" <<'PY'
+import sys, torch
+from bi_layer_agent.rollout import check_checkpoint_dataset
+if sys.argv[2] != "sft":
+    check_checkpoint_dataset(sys.argv[4], "cron" if sys.argv[3] == "icews" else sys.argv[3])
 with torch.cuda.device(sys.argv[1]):
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("Native BF16 GPU required")
@@ -96,17 +128,22 @@ graph=(--dataset "$dataset" --data-root "$root" --e5 "$BILAYER_E5" --retriever-d
 case "$mode" in
 sft)
     "$python_bin" -B -m bi_layer_agent.train_sft "${common[@]}" --finetune full \
-        --data "$sft_data" --epochs "${SFT_EPOCHS:-1}" --lr "${SFT_LR:-2e-5}" \
+        --dataset "$dataset" --data "$sft_data" --epochs "${SFT_EPOCHS:-1}" --lr "${SFT_LR:-2e-5}" \
         --gradient_accumulation_steps "${SFT_ACCUM:-8}" --output "$out"
     ;;
 grpo)
     "$python_bin" -B -m bi_layer_agent.train_grpo "${common[@]}" "${graph[@]}" --finetune full \
-        --stage both --group_size 8 --steps "$steps" --lr "${GRPO_LR:-2e-6}" --output "$out"
+        --stage both --group_size 8 "${step_args[@]}" --lr "${GRPO_LR:-2e-6}" --output "$out"
     ;;
 dev)
-    "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" --split dev --output "$out"
+    "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" --split dev --domain in --output "$out"
     ;;
 test)
-    "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" --split test --dual-test --output "$out"
+    if [[ "$dataset" == icews ]]; then
+        view=(--split test --domain ood)
+    else
+        view=(--split test --dual-test --domain in)
+    fi
+    "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" "${view[@]}" --output "$out"
     ;;
 esac

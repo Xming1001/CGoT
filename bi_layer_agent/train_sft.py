@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from collections import Counter
 from pathlib import Path
 
 from .datasets import rows
 from .prompts import STUDENT_PROMPTS, parse_action, has_think
 from .rollout import QWEN, chat_ids, encode_action, load_model, turn_end
+
+SFT_DATASETS = ("all", "multitq", "cron")
 
 
 class BF16MasterAdamW:
@@ -88,6 +91,7 @@ def require_sft_file(path):
     summary = report["combined_sft" if mixed else "final_sft"]
     expected = path.name.split(".")[1]
     seen = set()
+    counts = Counter()
     derived_count = 0
     for sample in rows(path):
         identity = (sample["dataset"], sample["id"])
@@ -98,13 +102,34 @@ def require_sft_file(path):
                         or not sample["source"].get("parents") or not sample["source"].get("proof_sha256")):
             raise ValueError("Missing or invalid derived CRON provenance")
         derived_count += derived
-        if (identity in seen or sample["split"] != "train" or sample["prompt_variant"] != expected
+        if (sample["dataset"] not in SFT_DATASETS[1:] or identity in seen
+                or sample["split"] != "train" or sample["prompt_variant"] != expected
                 or sample["messages"][0]["content"] != STUDENT_PROMPTS[expected]):
             raise ValueError("Duplicate, nontraining or inconsistent SFT record")
         seen.add(identity)
-    if not seen or len(seen) != summary["rows"] or derived_count != summary.get("derived_train", 0):
+        counts[sample["dataset"]] += 1
+    if (not seen or len(seen) != summary["rows"] or derived_count != summary.get("derived_train", 0)
+            or ("by_dataset" in summary and counts != summary["by_dataset"])):
         raise ValueError("SFT selection size mismatch")
     return expected
+
+
+def select_sft(path, dataset="all", max_turns=10):
+    """Verify the complete export before selecting in memory. Never create a partial lock."""
+    variant = require_sft_file(path)
+    if dataset not in SFT_DATASETS:
+        raise ValueError(f"Unknown SFT dataset: {dataset}")
+    samples = [r for r in rows(path) if dataset == "all" or r["dataset"] == dataset]
+    if not samples:
+        raise ValueError(f"No SFT examples for {dataset}")
+    actions = 0
+    for sample in samples:
+        n = sum(m["role"] == "assistant" for m in sample["messages"])
+        if not 0 < n <= max_turns:
+            raise ValueError("SFT trajectory outside the configured turn budget")
+        actions += n
+    return samples, {"prompt_variant": variant, "sft_dataset": dataset,
+                     "sft_rows": len(samples), "sft_actions": actions}
 
 
 def masked_turns(sample, tokenizer, *, spell_tags=True):
@@ -137,18 +162,23 @@ def masked_turns(sample, tokenizer, *, spell_tags=True):
         yield {"input_ids": prefix + response, "labels": [-100]*len(prefix) + response}
 
 
-def train(model, tokenizer, path, *, epochs=1, learning_rate=2e-5, seed=42, start_weight=1.0,
-          spell_tags=True, accumulation=1, max_turns=10):
+def train(model, tokenizer, path, *, dataset="all", max_turns=10, **kwargs):
+    """Keep the file-based training API and its optimizer-step return value."""
+    samples, _ = select_sft(path, dataset, max_turns)
+    return _train_samples(model, tokenizer, samples, max_turns=max_turns, **kwargs)["updates"]
+
+
+def _train_samples(model, tokenizer, samples, *, epochs=1, learning_rate=2e-5, seed=42,
+                   start_weight=1.0, spell_tags=True, accumulation=1, max_turns=10):
     import torch
     import torch.nn.functional as F
-    require_sft_file(path)
     if min(epochs, accumulation, max_turns) < 1 or learning_rate <= 0 or start_weight <= 0:
         raise ValueError("Invalid SFT parameters")
     rng = random.Random(seed)
     optimizer = build_optimizer(model, learning_rate)
     model.train()
     model.config.use_cache = False
-    steps = 0
+    steps = trained_rows = trained_actions = 0
     def update(count):
         if count < accumulation:
             for p in model.parameters():
@@ -158,15 +188,13 @@ def train(model, tokenizer, path, *, epochs=1, learning_rate=2e-5, seed=42, star
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
-    with Path(path).open(encoding="utf-8") as stream:
-        lines = [line for line in stream if line.strip()]
     for epoch in range(epochs):
-        rng.shuffle(lines)
+        rng.shuffle(samples)
         optimizer.zero_grad(set_to_none=True)
         pending = 0
         total_ce, tokens, first_hits, actions = 0., 0, 0, 0
-        for line in lines:
-            turns = list(masked_turns(json.loads(line), tokenizer, spell_tags=spell_tags))
+        for sample in samples:
+            turns = list(masked_turns(sample, tokenizer, spell_tags=spell_tags))
             if not 0 < len(turns) <= max_turns:
                 raise ValueError("SFT trajectory outside the configured turn budget")
             rng.shuffle(turns)
@@ -190,6 +218,8 @@ def train(model, tokenizer, path, *, epochs=1, learning_rate=2e-5, seed=42, star
                     pending = 0
                     steps += 1
                 del logits, ce, loss
+            trained_rows += 1
+        trained_actions += actions
         if pending:
             update(pending)
             steps += 1
@@ -199,12 +229,15 @@ def train(model, tokenizer, path, *, epochs=1, learning_rate=2e-5, seed=42, star
                               "train_first_token_accuracy": first_hits / actions}), flush=True)
     if not steps:
         raise ValueError("No supervised actions")
-    return steps
+    return {"updates": steps, "epochs": epochs, "trained_rows": trained_rows,
+            "trained_actions": trained_actions}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--dataset", choices=SFT_DATASETS, default="all",
+                        help="Filter only after verifying the complete audited student file")
     parser.add_argument("--model", "--model-path", "--model_path", default=str(QWEN))
     parser.add_argument("--finetune", choices=("full", "lora"), default="full")
     parser.add_argument("--full-params", "--full_params", dest="finetune", action="store_const", const="full")
@@ -224,24 +257,25 @@ def main():
     # Accept the original pilot command. Rollout history and SFT now share this default.
     parser.add_argument("--spell-think-tags", action="store_true", default=True, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    variant = require_sft_file(args.data)
+    samples, selection = select_sft(args.data, args.dataset, args.max_turns)
     if args.check_data:
-        print(json.dumps({"verified": str(args.data), "prompt": variant}))
+        print(json.dumps({"verified": str(args.data), "prompt": selection["prompt_variant"], **selection}))
         return
+    from .clean_splits import fingerprint
+    file_hash = fingerprint(args.data)
     import torch
     torch.manual_seed(args.seed)
     model, tok = load_model(args.model, args.device, train=True, rank=args.rank,
                             full=args.finetune == "full", precision=args.precision)
-    steps = train(model, tok, args.data, epochs=args.epochs, learning_rate=args.lr,
-                  seed=args.seed, start_weight=args.start_weight, spell_tags=args.spell_think_tags,
-                  accumulation=args.gradient_accumulation_steps, max_turns=args.max_turns)
+    stats = _train_samples(model, tok, samples, epochs=args.epochs, learning_rate=args.lr,
+                           seed=args.seed, start_weight=args.start_weight, spell_tags=args.spell_think_tags,
+                           accumulation=args.gradient_accumulation_steps, max_turns=args.max_turns)
     model.config.use_cache = True
     model.save_pretrained(args.output, safe_serialization=True)
     tok.save_pretrained(args.output)
-    from .clean_splits import fingerprint
-    metadata = {"updates": steps, "training": args.finetune, "precision": str(model.dtype),
-                "sft_source": args.data.resolve().parent.name, "sft_sha256": fingerprint(args.data),
-                "prompt_variant": variant, "max_turns": args.max_turns}
+    metadata = {**selection, **stats, "training": args.finetune, "precision": str(model.dtype),
+                "sft_source": args.data.resolve().parent.name, "sft_sha256": file_hash,
+                "max_turns": args.max_turns}
     (args.output / "bilayer.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata))
 

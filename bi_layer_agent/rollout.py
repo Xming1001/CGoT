@@ -54,6 +54,17 @@ def turn_end(tokenizer):
     return getattr(tokenizer, "eos_token_id", None)
 
 
+def check_checkpoint_dataset(model_path, expected):
+    """Reject a known cross-dataset checkpoint while allowing old and joint SFTs."""
+    path = Path(model_path) / "bilayer.json"
+    metadata = json.loads(path.read_text()) if path.is_file() else {}
+    for field in ("dataset", "sft_dataset"):
+        value = metadata.get(field)
+        if value is not None and value not in ("all", expected):
+            raise ValueError(f"{field}={value} in {path} does not match the {expected} training chain")
+    return metadata
+
+
 def prompt_variant(model_path, requested=None, adapter=None):
     if requested:
         return requested
