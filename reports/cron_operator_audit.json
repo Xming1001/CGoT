@@ -1,0 +1,90 @@
+{
+  "scope": "offline_official_train_annotated_facts_only",
+  "n_boolean": 0,
+  "by_type": {
+    "medium/sum": {
+      "total": 322,
+      "positive": 322,
+      "wrong_result_rejected": 322,
+      "missing_binding_rejected": 322
+    },
+    "medium/duration_compare": {
+      "total": 301,
+      "positive": 301,
+      "wrong_result_rejected": 301,
+      "missing_binding_rejected": 301
+    },
+    "medium/average": {
+      "total": 288,
+      "positive": 288,
+      "wrong_result_rejected": 288,
+      "missing_binding_rejected": 288
+    },
+    "medium/union": {
+      "total": 73,
+      "positive": 73,
+      "wrong_result_rejected": 73,
+      "missing_binding_rejected": 73
+    },
+    "medium/intersection": {
+      "total": 33,
+      "positive": 33,
+      "wrong_result_rejected": 33,
+      "missing_binding_rejected": 33
+    },
+    "medium/duration": {
+      "total": 5,
+      "positive": 5,
+      "wrong_result_rejected": 5,
+      "missing_binding_rejected": 5
+    },
+    "complex/rank_start_time": {
+      "total": 606,
+      "positive": 606,
+      "wrong_result_rejected": 606,
+      "missing_binding_rejected": 606
+    },
+    "complex/rank_end_time": {
+      "total": 532,
+      "positive": 532,
+      "wrong_result_rejected": 532,
+      "missing_binding_rejected": 532
+    },
+    "complex/duration_compare": {
+      "total": 293,
+      "positive": 293,
+      "wrong_result_rejected": 293,
+      "missing_binding_rejected": 293
+    },
+    "complex/average": {
+      "total": 293,
+      "positive": 293,
+      "wrong_result_rejected": 293,
+      "missing_binding_rejected": 293
+    },
+    "complex/sum": {
+      "total": 292,
+      "positive": 292,
+      "wrong_result_rejected": 292,
+      "missing_binding_rejected": 292
+    },
+    "complex/union": {
+      "total": 14,
+      "positive": 14,
+      "wrong_result_rejected": 14,
+      "missing_binding_rejected": 14
+    },
+    "complex/duration": {
+      "total": 1,
+      "positive": 1,
+      "wrong_result_rejected": 1,
+      "missing_binding_rejected": 1
+    },
+    "complex/intersection": {
+      "total": 1,
+      "positive": 1,
+      "wrong_result_rejected": 1,
+      "missing_binding_rejected": 1
+    }
+  }
+}

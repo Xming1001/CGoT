@@ -1,0 +1,303 @@
+{
+  "multitq": {
+    "dataset": "multitq",
+    "split": "test",
+    "facts": 461329,
+    "date_endpoints": {
+      "day": 922658,
+      "before_1677": 0
+    },
+    "excluded": {
+      "reversed": {
+        "count": 0
+      },
+      "missing_endpoint": {
+        "count": 0
+      }
+    },
+    "first_finite": "2005-01-01",
+    "last_finite": "2015-12-31",
+    "questions": {
+      "scored": 54584,
+      "Multiple": 15720,
+      "Single": 38864,
+      "multiple_answers": 17220,
+      "multi_full": {
+        "hits_at_1": 1.0,
+        "exact_set_em": 1.0,
+        "f1": 1.0
+      },
+      "multi_first_only": {
+        "hits_at_1": 1.0,
+        "exact_set_em": 0.0,
+        "f1": 0.6666666666666666
+      }
+    },
+    "hints": {
+      "time/day": "YYYY-MM-DD",
+      "entity": "canonical name or JSON array for multiple answers",
+      "time/year": "YYYY",
+      "time/month": "YYYY-MM"
+    },
+    "shapes": {
+      "time/day": {
+        "YYYY-MM-DD": 39861
+      },
+      "entity": {
+        "canonical name": 267155,
+        "multiple": 89603
+      },
+      "time/year": {
+        "YYYY": 39884
+      },
+      "time/month": {
+        "YYYY-MM": 39887
+      }
+    },
+    "rank_direction": {}
+  },
+  "cron": {
+    "dataset": "cron",
+    "split": "test",
+    "facts": 327956,
+    "date_endpoints": {
+      "day": 655912,
+      "before_1677": 8620,
+      "negative_year": 0,
+      "zero_month": 0,
+      "zero_day": 0
+    },
+    "excluded": {
+      "reversed": {
+        "count": 652
+      },
+      "missing_endpoint": {
+        "count": 27
+      }
+    },
+    "first_finite": "0001-01-01",
+    "last_finite": "9500-01-01",
+    "questions": {
+      "scored": 8146,
+      "simple": 2400,
+      "medium": 2651,
+      "unlabeled": 198,
+      "complex": 3095
+    },
+    "hints": {
+      "relation_duration/sum/medium": "N years, N months, N days, N hours, N minutes, N seconds",
+      "subject": "canonical name",
+      "object": "canonical name",
+      "timestamp_range": "start date and end date",
+      "duration": "end date - start date",
+      "relation_duration/duration_compare/medium": "shorter / longer / equals",
+      "timestamp_end": "YYYY-MM-DD",
+      "timestamp_start": "YYYY-MM-DD",
+      "relation_duration/average/medium": "N years, N months, N days, N hours, N minutes, N seconds",
+      "relation_union_or_intersection": "(start date, end date)",
+      "relation_duration/duration/medium": "(start date, end date)",
+      "relation_ranking/rank_start_time/complex": "integer, one-based ascending rank",
+      "relation_ranking/rank_end_time/complex": "integer, one-based ascending rank",
+      "relation_duration/duration_compare/complex": "integer",
+      "relation_duration/average/complex": "N years, N months, N days, N hours, N minutes, N seconds",
+      "relation_duration/sum/complex": "N years, N months, N days, N hours, N minutes, N seconds",
+      "relation_duration/duration/complex": "(start date, end date)"
+    },
+    "shapes": {
+      "relation_duration/sum/medium": {
+        "N years, N months, N days, N hours, N minutes, N seconds": 322
+      },
+      "subject": {
+        "canonical name": 5949
+      },
+      "object": {
+        "canonical name": 5870
+      },
+      "timestamp_range": {
+        "start date and end date": 1202
+      },
+      "duration": {
+        "end date - start date": 1215
+      },
+      "relation_duration/duration_compare/medium": {
+        "shorter / longer / equals": 301
+      },
+      "timestamp_end": {
+        "YYYY-MM-DD": 1192
+      },
+      "timestamp_start": {
+        "YYYY-MM-DD": 1198
+      },
+      "relation_duration/average/medium": {
+        "N years, N months, N days, N hours, N minutes, N seconds": 288
+      },
+      "relation_union_or_intersection": {
+        "(start date, end date)": 121
+      },
+      "relation_duration/duration/medium": {
+        "(start date, end date)": 5
+      },
+      "relation_ranking/rank_start_time/complex": {
+        "integer": 606
+      },
+      "relation_ranking/rank_end_time/complex": {
+        "integer": 532
+      },
+      "relation_duration/duration_compare/complex": {
+        "integer": 293
+      },
+      "relation_duration/average/complex": {
+        "N years, N months, N days, N hours, N minutes, N seconds": 293
+      },
+      "relation_duration/sum/complex": {
+        "N years, N months, N days, N hours, N minutes, N seconds": 292
+      },
+      "relation_duration/duration/complex": {
+        "(start date, end date)": 1
+      }
+    },
+    "rank_direction": {
+      "relation_ranking/rank_start_time/complex": {
+        "ascending": 424
+      },
+      "relation_ranking/rank_end_time/complex": {
+        "ascending": 355
+      }
+    },
+    "cron_audit": {
+      "excluded_rows": 679,
+      "excluded_unique_triples": 663,
+      "excluded_date_endpoints": {
+        "negative_year": 0,
+        "zero_month": 0,
+        "zero_day": 0,
+        "invalid_date": 0,
+        "before_1677": 341
+      },
+      "excluded_year_digit_counts": {
+        "4": 1076,
+        "2": 105,
+        "3": 172,
+        "1": 5
+      },
+      "annotated_events": 17481,
+      "unique_events": 1000,
+      "matched_events": 17481,
+      "missing_events": 0,
+      "events_sharing_excluded_triple": 0
+    }
+  },
+  "icews": {
+    "dataset": "icews",
+    "split": "test",
+    "facts": 108005,
+    "date_endpoints": {
+      "day": 99184,
+      "before_1677": 11,
+      "open": 116826
+    },
+    "excluded": {
+      "reversed": {
+        "count": 0
+      },
+      "missing_endpoint": {
+        "count": 0
+      }
+    },
+    "first_finite": "0017-01-10",
+    "last_finite": "3018-03-23",
+    "questions": {
+      "scored": 14541,
+      "simple": 5994,
+      "complex": 3250,
+      "unlabeled": 80,
+      "medium": 5297
+    },
+    "hints": {
+      "timestamp_end": "YYYY-MM-DD or open time labels for unbounded intervals",
+      "timestamp_start": "YYYY-MM-DD or open time labels for unbounded intervals",
+      "subject": "canonical name",
+      "object": "canonical name",
+      "timestamp_range": "start date and end date",
+      "duration": "end date - start date",
+      "relation_union_or_intersection": "(start date, end date)",
+      "relation_duration/sum/medium": "N years, N months, N days, N hours, N minutes, N seconds or open time labels for unbounded intervals",
+      "relation_duration/average/medium": "N years, N months, N days, N hours, N minutes, N seconds or open time labels for unbounded intervals",
+      "relation_duration/duration/medium": "(start date, end date)",
+      "relation_duration/duration_compare/medium": "shorter / longer / equals",
+      "relation_ranking/rank_start_time/complex": "integer, one-based ascending rank",
+      "relation_duration/sum/complex": "N years, N months, N days, N hours, N minutes, N seconds or open time labels for unbounded intervals",
+      "relation_ranking/rank_end_time/complex": "integer, one-based ascending rank",
+      "relation_duration/duration_compare/complex": "integer",
+      "relation_duration/duration/complex": "(start date, end date)",
+      "relation_duration/average/complex": "N years, N months, N days, N hours, N minutes, N seconds or open time labels for unbounded intervals"
+    },
+    "shapes": {
+      "timestamp_end": {
+        "YYYY-MM-DD": 1209,
+        "open": 1823
+      },
+      "timestamp_start": {
+        "open": 1499,
+        "YYYY-MM-DD": 1536
+      },
+      "subject": {
+        "canonical name": 11006
+      },
+      "object": {
+        "canonical name": 11090
+      },
+      "timestamp_range": {
+        "start date and end date": 3038
+      },
+      "duration": {
+        "end date - start date": 2996
+      },
+      "relation_union_or_intersection": {
+        "(start date, end date)": 9988
+      },
+      "relation_duration/sum/medium": {
+        "N years, N months, N days, N hours, N minutes, N seconds": 104,
+        "open": 636
+      },
+      "relation_duration/average/medium": {
+        "open": 638,
+        "N years, N months, N days, N hours, N minutes, N seconds": 123
+      },
+      "relation_duration/duration/medium": {
+        "(start date, end date)": 616
+      },
+      "relation_duration/duration_compare/medium": {
+        "shorter / longer / equals": 752
+      },
+      "relation_ranking/rank_start_time/complex": {
+        "integer": 1760
+      },
+      "relation_duration/sum/complex": {
+        "open": 847,
+        "N years, N months, N days, N hours, N minutes, N seconds": 33
+      },
+      "relation_ranking/rank_end_time/complex": {
+        "integer": 1811
+      },
+      "relation_duration/duration_compare/complex": {
+        "integer": 906
+      },
+      "relation_duration/duration/complex": {
+        "(start date, end date)": 522
+      },
+      "relation_duration/average/complex": {
+        "open": 869,
+        "N years, N months, N days, N hours, N minutes, N seconds": 45
+      }
+    },
+    "rank_direction": {
+      "relation_ranking/rank_start_time/complex": {
+        "ascending": 1291
+      },
+      "relation_ranking/rank_end_time/complex": {
+        "ascending": 1205
+      }
+    }
+  }
+}

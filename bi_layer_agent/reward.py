@@ -1,0 +1,311 @@
+"""Answer metrics, terminal evidence provenance and process rewards."""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from statistics import mean
+from itertools import product
+
+from .schema import NEG_INF, POS_INF, TimeSpan, format_day
+
+
+def normalize(value):
+    value = unicodedata.normalize("NFKC", str(value)).casefold().replace("_", " ")
+    value = " ".join(value.split())
+    if re.fullmatch(r"\d+(st|nd|rd|th)", value):
+        return value[:-2]
+    return value
+
+
+def parse_answer(text, graph=None):
+    if not text or not text.strip():
+        return []
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            values = json.loads(text)
+            if isinstance(values, list) and all(type(v) in (str, int, float) for v in values):
+                return [str(v) for v in values]
+        except json.JSONDecodeError:
+            pass
+    if "\n" in text or ";" in text:
+        return [x.strip() for x in re.split(r"[\n;]", text) if x.strip()]
+    if re.fullmatch(r"[\d,]+ days?", text):
+        return [text]
+    if "," in text and not text.startswith(("(", "[")) and not re.search(r"\d+ years?,", text):
+        if graph and any(normalize(text) in (normalize(b.subj), normalize(b.obj))
+                         for e in graph.edges.values() for b in e.bindings):
+            return [text]
+        return [x.strip() for x in text.split(",") if x.strip()]
+    return [text]
+
+
+def metrics(predictions, answers):
+    pred = [normalize(p) for p in predictions]
+    p, g = set(pred), set(map(normalize, answers))
+    hits = float(bool(pred) and pred[0] in g)
+    exact = float(bool(g) and p == g)
+    f1 = 2 * len(p & g) / max(1, len(p) + len(g))
+    return {"hits_at_1": hits, "exact_set_em": exact, "f1": f1}
+
+
+def _duration(days):
+    years, rem = divmod(int(days), 365)
+    months, days = divmod(rem, 30)
+    return f"{years} years, {months} months, {days} days, 0 hours, 0 minutes, 0 seconds"
+
+
+def _values(span):
+    start = "beginning of time" if span.ts == NEG_INF else span.raw_ts
+    end = "end of time" if span.te == POS_INF else span.raw_te
+    values = {start, end, span.raw_ts, span.raw_te, f"{start} and {end}", f"{start} to {end}",
+              f"{end} - {start}", f"({start}, {end})", str(span),
+              f"[{start}, {end}]", f"{start} .. {end}"}
+    first = "0001-01-01T00:00:00.000000" if span.ts == NEG_INF else start
+    last = "9999-12-31T23:59:59.999999" if span.te == POS_INF else end
+    values.add(f"({first}, {last})")
+    for endpoint in (span.ts, span.te):
+        if endpoint not in (NEG_INF, POS_INF):
+            day = format_day(endpoint)
+            values.update([day, day.rsplit("-", 1)[0], day.rsplit("-", 2)[0]])
+    if span.ts != NEG_INF and span.te != POS_INF:
+        values.update([str(span.dur_days), f"{span.dur_days} days", f"{span.dur_days:,} days", _duration(span.dur_days)])
+    else:
+        values.add("forever")
+    return values
+
+
+def _edge_order(graph, edges):
+    """Recover the named event order from bound triples, never from event labels."""
+    question = normalize(graph.question)
+
+    def position(edge):
+        offsets = []
+        for b in edge.bindings:
+            for text in (f"{b.subj} {b.rel} {b.obj}", b.subj, b.obj):
+                pos = question.find(normalize(text))
+                if pos >= 0:
+                    offsets.append(pos)
+                    break
+        return min(offsets, default=len(question))
+
+    return sorted(edges, key=position)
+
+
+def _semantic_operation(graph, kind):
+    """Post-answer verifier only. Never construct or modify a policy action."""
+    if kind:
+        return kind
+    expr = normalize(graph.target_expr)
+    q = normalize(graph.question)
+    if "rank" in expr or "rank" in q:
+        if "duration" in expr or "duration" in q:
+            return "duration_compare"
+        if "end time" in q or re.search(r"\b(te|end|ending)\b", expr):
+            return "rank_end_time"
+        if "start time" in q or re.search(r"\b(ts|start|beginning)\b", expr):
+            return "rank_start_time"
+        return "unknown_rank"
+    if re.search(r"\b(union|intersection|average|sum)\b", expr):
+        return re.search(r"\b(union|intersection|average|sum)\b", expr)[1]
+    if "total duration" in q or "total duration" in expr:
+        return "sum"
+    if "average duration" in q:
+        return "average"
+    return None
+
+
+def _component_witness(operation, span_lists, value):
+    """One possible occurrence per named event. Never fill gaps in a disconnected union."""
+    from .bi_layer_graph import _union
+    # The verifier is existential over independently bound event occurrences.
+    # Coalesce duplicate projection coordinates before considering combinations.
+    for spans in product(*span_lists):
+        left = max(spans, key=lambda s: s.ts)
+        right = min(spans, key=lambda s: s.te)
+        if operation == "union":
+            merged = _union(spans)
+            if len(merged) != 1:
+                continue
+            interval = merged[0]
+        elif left.ts <= right.te:
+            interval = TimeSpan(left.ts, right.te, left.raw_ts, right.raw_te)
+        else:
+            continue
+        if value in {normalize(x) for x in _values(interval)}:
+            return True
+    return False
+
+
+def _arithmetic_witness(operation, span_lists, value):
+    """Check a rank or duration against actual observed occurrences, including ties."""
+    ranks = operation in ("rank_start_time", "rank_end_time", "duration_compare")
+    def mark(s):
+        if operation == "rank_start_time":
+            return s.ts
+        if operation == "rank_end_time":
+            return s.te
+        return s.dur_days
+
+    options = [{mark(s) for s in spans if operation in ("rank_start_time", "rank_end_time")
+                or (s.ts != NEG_INF and s.te != POS_INF)} for spans in span_lists]
+    if not all(options):
+        return False
+    if operation == "duration_compare" and len(options) == 2:
+        return any(value == ("equals" if x == y else "longer" if x > y else "shorter")
+                   for x, y in product(*options))
+    if ranks:
+        # Rank of the first named event, ascending with ties. Other events
+        # contribute exactly one smaller/not-smaller vote each, not one per span.
+        if value not in {str(i) for i in range(1, len(options) + 1)}:
+            return False
+        for first in options[0]:
+            lo = 1 + sum(max(s) < first for s in options[1:])
+            hi = 1 + sum(min(s) < first for s in options[1:])
+            if lo <= int(value) <= hi:
+                return True
+        return False
+    totals = {0}
+    for choices in options:
+        totals = {a + b for a in totals for b in choices}
+    divisor = len(options) if operation == "average" else 1
+    for total in totals:
+        days = total // divisor
+        if value in (_duration(days), str(days), f"{days} days", f"{total/divisor:g}"):
+            return True
+    return False
+
+
+def _boolean_witness(graph, live, value):
+    """Require an explicit comparison and verify all constraints on the same occurrences."""
+    if not graph.constraints or not live or any(e.status != "BOUND" or not e.bindings for e in live):
+        return False
+    relevant = set()
+    for c in graph.constraints.values():
+        relevant.update(k for k in [c.target_edge, c.ref_edge, *c.group_edges] if k)
+    if not relevant or not relevant <= {e.edge_id for e in live}:
+        return False
+    # Evaluate the actual conjunction, not the union of alternative windows.
+    from dataclasses import replace
+    from .schema import FoldedTripleBinding
+    edges = [e for e in live if e.edge_id in relevant]
+    choices = [set(s for b in e.bindings for s in b.spans) for e in edges]
+    if not all(choices):
+        return False
+    for combination in product(*choices):
+        selected = {e.edge_id: s for e, s in zip(edges, combination)}
+        subset = dict(graph.edges)
+        for key, s in selected.items():
+            e = subset[key]
+            subset[key] = replace(e, bindings=[FoldedTripleBinding(e.subj, e.rel, e.obj, [s])])
+        scenario = replace(graph, edges=subset)
+        if not all(scenario.compute_active_window(k).allows(s) for k, s in selected.items()):
+            continue
+        if any(c.ctype.startswith("IMMEDIATELY_") and (
+                selected[c.target_edge].te != selected[c.ref_edge].ts if c.ctype.endswith("BEFORE")
+                else selected[c.target_edge].ts != selected[c.ref_edge].te)
+               for c in graph.constraints.values()):
+            continue
+        return value in ("yes", "true")
+    return value in ("no", "false")
+
+
+def interval_refusal(graph, operation, level):
+    """Require a temporal contradiction on every joint binding of the named events."""
+    from .bi_layer_graph import _union
+    if not graph.timeline_enabled or operation not in ("intersection", "union"):
+        return False
+    live = [e for e in graph.edges.values() if e.status != "PRUNED"]
+    if len(live) not in (2, 3) or len(live) != {"medium": 2, "complex": 3}.get(level, len(live)):
+        return False
+    if any(e.status != "BOUND" or len(e.bindings) != 1 for e in live):
+        return False
+    facts = [e.bindings[0] for e in live]
+    if len({(b.subj, b.rel, b.obj) for b in facts}) != len(facts) or any(not b.spans for b in facts):
+        return False
+    if operation == "intersection":
+        return graph.compute_group_overlap([e.edge_id for e in live]).disjoint_days is not None
+    # A chain A--B--C may have no common date and still form a single union.
+    return all(len(_union(spans)) > 1 for spans in product(*(set(b.spans) for b in facts)))
+
+
+def grounded(predictions, graph, *, kind=None, level=None):
+    """Require a witness using bound KG facts, never an answer label or hidden event list."""
+    if graph is None or not predictions:
+        return False
+    live = [e for e in graph.edges.values() if e.status != "PRUNED"]
+    values = set(map(normalize, predictions))
+    if "no answer" in values:
+        if len(predictions) != 1:
+            return False
+        if kind in ("intersection", "union"):
+            return interval_refusal(graph, kind, level)
+        if any(e.status == "EMPTY" for e in live):
+            return True
+        return graph.timeline_enabled and any(
+            c.ctype == "OVERLAP" and all(graph.edges[k].status == "BOUND" for k in c.group_edges)
+            and graph.compute_group_overlap(c.group_edges).disjoint_days is not None
+            for c in graph.constraints.values())
+    if len(values) == 1 and values <= {"yes", "true", "no", "false"}:
+        return graph.timeline_enabled and _boolean_witness(graph, live, next(iter(values)))
+    operation = _semantic_operation(graph, kind)
+    if operation in ("sum", "average", "duration_compare", "rank_start_time", "rank_end_time",
+                     "union", "intersection", "duration", "unknown_rank"):
+        required = {"medium": 2, "complex": 3}.get(level)
+        if operation.startswith("rank_"):
+            required = 3
+        if (not graph.timeline_enabled or len(values) != 1 or len(live) < 2 or
+                (required and len(live) != required) or operation == "unknown_rank"
+                or any(e.status != "BOUND" for e in live)):
+            return False
+        ordered = _edge_order(graph, live)
+        spans = [{s for b in e.bindings for s in b.spans} for e in ordered]
+        if not all(spans):
+            return False
+        value = next(iter(values))
+        if operation in ("union", "intersection", "duration"):
+            return _component_witness(operation, spans, value)
+        return _arithmetic_witness(operation, spans, value)
+    evidence = set()
+    for e in live:
+        if e.status != "BOUND":
+            continue
+        for b in e.bindings:
+            evidence.update([b.subj, b.obj, b.rel])
+            for span in b.spans:
+                evidence.update(_values(span))
+    if graph.timeline_enabled:
+        for c in graph.constraints.values():
+            if c.ctype == "OVERLAP" and all(graph.edges[k].status == "BOUND" for k in c.group_edges):
+                for span in graph.compute_group_overlap(c.group_edges).spans:
+                    evidence.update(_values(span))
+    return values <= set(map(normalize, evidence))
+
+
+@dataclass(frozen=True)
+class Reward:
+    total: float
+    outcome: float
+    gate: float
+    format: float
+    progress: float
+    penalty: float
+
+
+def score(env, answers, *, kind=None, level=None):
+    if env.error or env.graph is None:
+        return Reward(-0.2, 0, 0.2, -0.2, 0, 0)
+    predictions = parse_answer(env.answer, env.graph)
+    values = metrics(predictions, answers)
+    outcome = values["f1" if len(set(map(normalize, answers))) > 1 else "exact_set_em"]
+    gate = 1.0 if grounded(predictions, env.graph, kind=kind, level=level) else 0.2
+    stats = env.stats
+    progress = (0.10 * stats.bindings + 0.05 * min(stats.tightenings, stats.updates)) / max(1, stats.updates)
+    progress = min(progress, 0.15)
+    penalty = 0.05 * stats.repeats
+    # Missing <think> affects only the fraction of the completion format bonus.
+    fmt = 0.05 * mean(stats.think_flags) if env.answer is not None and stats.think_flags else 0.0
+    total = max(-0.2, min(1.2, outcome * gate + fmt + progress - penalty))
+    return Reward(total, outcome, gate, fmt, progress, penalty)

@@ -1,0 +1,43 @@
+{
+  "status": "passed",
+  "source_type": "derived_train",
+  "direct_official_questions": 0,
+  "candidate_questions": 72,
+  "rows": 71,
+  "no_answer": 71,
+  "replay_passed": 71,
+  "full_kg_proofs": 71,
+  "physical_parents": 177,
+  "by_type": {
+    "complex/intersection": {
+      "candidates": 18,
+      "kept": 17
+    },
+    "complex/union": {
+      "candidates": 18,
+      "kept": 18
+    },
+    "medium/intersection": {
+      "candidates": 18,
+      "kept": 18
+    },
+    "medium/union": {
+      "candidates": 18,
+      "kept": 18
+    }
+  },
+  "corrected": 2,
+  "quota_dropped": 0,
+  "per_message_masks": true,
+  "variants": [
+    "standard",
+    "compact"
+  ],
+  "seed": 20261216,
+  "distinct_events": 180,
+  "shared_single_events_with_val_or_test": 180,
+  "matched_official_event_pairs": 0,
+  "duplicate_questions": 0,
+  "held_out_text_overlap": 0,
+  "sft_or_grpo_text_overlap": 0
+}

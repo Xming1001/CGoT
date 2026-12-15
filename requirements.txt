@@ -1,5 +1,6 @@
-# Install the CUDA build of torch separately (see README).
-transformers==4.56.1
-peft==0.17.1
-accelerate==1.10.1
-safetensors>=0.5.3
+# Install the appropriate PyTorch build for the target GPU first.
+-r b200/requirements.txt
+openai>=1.75,<3
+python-dotenv>=1.0,<2
+pyarrow>=15
+peft>=0.14,<0.18
