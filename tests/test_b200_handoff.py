@@ -38,9 +38,12 @@ class SftSelection(unittest.TestCase):
 
     def lock(self):
         write(self.path, self.samples)
+        prompt = self.root / "student.standard.txt"
+        prompt.write_text(self.samples[0]["messages"][0]["content"] + "\n")
         save_json(self.root / "zero_leakage_audit.json", {
             "status": "passed", "scope": "final", "strict_only": False, "strict_official_manifests": True,
-            "default_sft": "with_no_answer", "files": {"with_no_answer/" + self.path.name: fingerprint(self.path)},
+            "default_sft": "with_no_answer", "files": {"with_no_answer/" + self.path.name: fingerprint(self.path),
+                                                      prompt.name: fingerprint(prompt)},
             "final_sft": {"rows": 2}, "derived_sft": {"rows": 1},
             "combined_sft": {"rows": 3, "derived_train": 1, "by_dataset": {"cron": 2, "multitq": 1}}})
 
@@ -119,6 +122,7 @@ class HandoffRoutes(unittest.TestCase):
                 "facts": 1, "raw": 2, "scored": 2, "unlabeled": 0, "null_answers": 1})
             output = directory / "result"
             argv = ["eval", "--dataset", "icews", "--domain", "ood", "--split", "test",
+                    "--eval-backend", "hf",
                     "--model", str(directory), "--lexical-only", "--output", str(output)]
             from tests.test_environment import INIT, policy
             actions = [INIT, "<answer>A</answer>", INIT, "<answer>no answer</answer>"]
@@ -156,7 +160,8 @@ class HandoffRoutes(unittest.TestCase):
             stub.chmod(0o700)
             env = dict(os.environ, PYTHON_BIN=str(stub), BILAYER_STAGE_DIR=str(stage),
                        BILAYER_E5=str(root), SFT_SOURCE="auto", PROMPT_VARIANT="standard")
-            for name in ("STEPS", "BATCH_SIZE", "GROUP_SIZE", "SAVE_EVERY", "FULL_POOL", "RESUME_FROM"):
+            for name in ("STEPS", "BATCH_SIZE", "GROUP_SIZE", "SAVE_EVERY", "FULL_POOL", "RESUME_FROM",
+                         "ROLLOUT_BACKEND", "MICRO_BATCH_SIZE", "REF_BATCH_SIZE", "HF_BATCH_SIZE"):
                 env.pop("GRPO_" + name, None)
 
             def call(mode, task, ok=True):
@@ -171,13 +176,19 @@ class HandoffRoutes(unittest.TestCase):
             for mode, copies in (("check", 2), ("grpo", 1)):
                 args = call(mode, "cron")
                 for opt, value in (("--steps", "500"), ("--batch-size", "16"),
-                                   ("--group-size", "8"), ("--save-every", "100")):
+                                   ("--group-size", "8"), ("--save-every", "100"),
+                                   ("--rollout-backend", "auto"), ("--micro-batch-size", "4"),
+                                   ("--ref-batch-size", "8"), ("--hf-batch-size", "8")):
                     self.assertEqual([args[i+1] for i, v in enumerate(args) if v == opt], [value] * copies)
-            env.update(GRPO_STEPS="20", GRPO_BATCH_SIZE="2", GRPO_GROUP_SIZE="6", GRPO_SAVE_EVERY="0")
+            env.update(GRPO_STEPS="20", GRPO_BATCH_SIZE="2", GRPO_GROUP_SIZE="6", GRPO_SAVE_EVERY="0",
+                       GRPO_ROLLOUT_BACKEND="hf", GRPO_MICRO_BATCH_SIZE="2", GRPO_REF_BATCH_SIZE="3",
+                       BILAYER_RETRIEVER_DEVICE="cpu")
             for mode in ("grpo", "check"):
                 args = call(mode, "multitq")
                 for opt, value in (("--steps", "20"), ("--batch-size", "2"),
-                                   ("--group-size", "6"), ("--save-every", "0")):
+                                   ("--group-size", "6"), ("--save-every", "0"),
+                                   ("--rollout-backend", "hf"), ("--micro-batch-size", "2"),
+                                   ("--ref-batch-size", "3"), ("--retriever-device", "cpu")):
                     self.assertEqual(args[args.index(opt) + 1], value)
             env.update(GRPO_FULL_POOL="1", GRPO_RESUME_FROM="step-100")
             args = call("grpo", "cron")
@@ -189,6 +200,14 @@ class HandoffRoutes(unittest.TestCase):
                 self.assertEqual(args[args.index("--split") + 1], "test")
                 self.assertEqual(args[args.index("--domain") + 1], "ood" if task == "icews" else "in")
                 self.assertEqual("--dual-test" in args, task != "icews")
+                self.assertEqual(args[args.index("--eval-backend") + 1], "auto")
+                self.assertEqual(args[args.index("--eval-batch-size") + 1], "128")
+            env.update(EVAL_BACKEND="vllm", EVAL_BATCH_SIZE="64", EVAL_VLLM_MEMORY_FRACTION="0.7")
+            for mode in ("dev", "test"):
+                args = call(mode, "cron")
+                for opt, value in (("--eval-backend", "vllm"), ("--eval-batch-size", "64"),
+                                   ("--vllm-memory-fraction", "0.7")):
+                    self.assertEqual(args[args.index(opt) + 1], value)
             for mode in ("sft", "grpo", "dev"):
                 call(mode, "icews", ok=False)
             for mode in ("grpo", "dev", "test"):
@@ -246,11 +265,12 @@ class GrpoBatches(unittest.TestCase):
         self.kg = self.root / "kg.csv"
         self.kg.write_text("id,subject,predicate,object,start_time,end_time\n1,A,R,B,2000,2002\n")
 
-    def pools(self, hard, easy):
+    def pools(self, hard, easy, *, intervals=False):
         files = {}
         for stage, size in ((1, hard), (2, hard + easy)):
             path = self.root / "strict" / f"cron.rl_s{stage}.jsonl"
             write(path, (dict(id=i, question=f"Question {i}?", answer="A", split="train",
+                              temporal_relation="union" if intervals and i < 1000 else "other",
                               question_level="medium" if i < hard else "simple") for i in range(size)))
             files[str(path.relative_to(self.root))] = fingerprint(path)
         save_json(self.root / "zero_leakage_audit.json",
@@ -282,6 +302,118 @@ class GrpoBatches(unittest.TestCase):
             train_grpo.schedule_summary(args, [(1, duplicate)] + plan[1:])
         with self.assertRaisesRegex(ValueError, "Insufficient"):
             self.cli(output, "--check-data", "--steps", "501")
+
+    def test_refusals_replace_hard_slots_within_each_stage(self):
+        self.pools(7000, 1500, intervals=True)
+        folder = self.root / "rl_refusal"
+        folder.mkdir()
+        records, proofs = [], []
+        parent = 0
+        for level, size in (("medium", 2), ("complex", 3)):
+            for op in ("union", "intersection"):
+                for _ in range(40):
+                    qid = f"cron_rl_na_{len(records)}"
+                    refs = [{"id": str(1000 + i)} for i in range(parent, parent + size)]
+                    parent += size
+                    records.append(dict(id=qid, question=f"Separate {qid}?", answer="No Answer",
+                                        temporal_relation=op, question_level=level, split="train",
+                                        source={"parents": refs}))
+                    proofs.append(dict(id=qid, events=[str(int(p["id"]) % 200) for p in refs]))
+        write(folder / "cron.jsonl", records)
+        write(folder / "proofs.jsonl", proofs)
+        save_json(folder / "audit.json", {})
+        with patch("bi_layer_agent.rl_refusal.verify") as verify:
+            summary = self.cli(self.root / "unused", "--check-data")
+            # Only medium/union has positives, yet all four buckets participate.
+            self.assertEqual(summary["refusals"], 40)
+            self.assertEqual(summary["official_questions"], 7960)
+            self.assertEqual(summary["refusals_by_stage"], {"1": 16, "2": 24})
+            self.assertEqual(summary["refusal_batches"], 40)
+            self.assertEqual(summary["refusal_distinct_events"], 100)
+            self.assertEqual(summary["refusal_event_uses"], 100)
+            self.assertEqual(summary["max_refusal_event_uses"], 1)
+            self.assertEqual(summary["max_refusals_per_batch"], 1)
+            self.assertEqual(set(summary["refusal_batch_gaps"]), {"12", "13"})
+            self.assertEqual(sum(summary["refusal_batch_gaps"].values()), 39)
+            self.assertEqual(summary["stages"], {"1/hard": 3200, "2/hard": 3360, "2/easy": 1440})
+            self.assertEqual(summary["refusal_buckets"],
+                             {f"{stage}/{level}/{op}": n for stage, n in ((1, 4), (2, 6))
+                              for level in ("medium", "complex") for op in ("intersection", "union")})
+            verify.assert_called_once_with(self.root, folder)
+            plan = train_grpo.schedule(self.root, "cron", 500, 42, refusal_dir=folder)
+            positive = train_grpo.schedule(self.root, "cron", 500, 42)
+            self.assertEqual(plan, train_grpo.schedule(self.root, "cron", 500, 42, refusal_dir=folder))
+            changed = [(a, b) for a, b in zip(positive, plan) if a != b]
+            def donor_ids(rows):
+                ids = {q.qid for _, q in rows if q.required_events}
+                return {p["id"] for r in records if r["id"] in ids for p in r["source"]["parents"]}
+
+            donors = donor_ids(plan)
+            self.assertEqual(len(donors), 100)
+            self.assertTrue(donors.isdisjoint(q.qid for _, q in plan))
+            self.assertTrue(all(a.kind == "other" and a.difficulty == b.difficulty == "hard"
+                                and (b.required_events or a.qid in donors)
+                                for (_, a), (_, b) in changed))
+            first = train_grpo.schedule(self.root, "cron", 200, 42, stage="1", refusal_dir=folder)
+            used = {q.qid for _, q in first}
+            self.assertEqual(sum(bool(q.required_events) for _, q in first), 16)
+            second = train_grpo.schedule(self.root, "cron", 300, 42, stage="2", exclude=used,
+                                         refusal_dir=folder)
+            self.assertTrue(used.isdisjoint(q.qid for _, q in second))
+            self.assertTrue(donor_ids(first + second).isdisjoint(q.qid for _, q in first + second))
+            self.assertEqual(sum(bool(q.required_events) for _, q in second), 24)
+            self.assertEqual(len({e for _, q in first + second for e in q.required_events}), 100)
+            with self.assertRaisesRegex(ValueError, "MultiTQ"):
+                train_grpo.schedule(self.root, "multitq", 500, 42, refusal_dir=folder)
+            verify.reset_mock()
+            official = self.cli(self.root / "unused", "--check-data", "--rl-source", "official")
+            self.assertEqual(official["official_questions"], 8000)
+            self.assertEqual(official["refusals"], 0)
+            verify.assert_not_called()
+
+    def test_small_refusal_buckets_preserve_positives_and_exclude_parents(self):
+        from bi_layer_agent.train_grpo import _mix_refusals, _refusal_targets
+        self.assertEqual(_refusal_targets(160, 240), (1, 1))
+        self.assertEqual(_refusal_targets(0, 199), (0, 0))
+        plan = [(1, datasets.QA(f"Q{i}", ["A"], "hard", "union" if i < 8 else
+                                "intersection" if i < 11 else "other", str(i), level="medium"))
+                for i in range(400)]
+        original = list(plan)
+        grouped = {}
+        parents = {}
+        for op in ("union", "intersection"):
+            group = [datasets.QA(f"N{i}", ["No Answer"], "hard", op, op + str(i), level="medium",
+                                 required_events=(op + str(i),)) for i in range(5)]
+            grouped["medium", op] = group
+            parents.update({q.qid: {f"blocked-{op}"} if i == 4 else {f"U-{op}-{i}"}
+                            for i, q in enumerate(group)})
+        prior = {"blocked-union", "blocked-intersection"}
+        _mix_refusals(plan, grouped, parents, prior, {1: []}, 42, 10)
+        self.assertEqual(plan[:11], original[:11])
+        self.assertEqual({q.kind for _, q in plan if q.required_events}, {"union", "intersection"})
+        self.assertTrue({"union4", "intersection4"}.isdisjoint(q.qid for _, q in plan))
+        self.assertEqual([i // 10 for i, (_, q) in enumerate(plan) if q.required_events], [10, 30])
+        with self.assertRaisesRegex(ValueError, "previous stage used"):
+            _mix_refusals(original, grouped, parents, prior | {"union4"}, {1: []}, 42, 10)
+        with self.assertRaisesRegex(ValueError, "requires 2 independent"):
+            _mix_refusals(original, grouped, parents, set(parents), {1: []}, 42, 10)
+
+    def test_fill_interval_positives_only_from_unused_hard_spares(self):
+        from bi_layer_agent.train_grpo import _mix_refusals
+        def qa(i, kind="other", proof=()):
+            return datasets.QA(f"Q{i}", ["No Answer" if proof else "A"], "hard", kind, str(i),
+                               level="medium", required_events=proof)
+
+        grouped = {("medium", "union"): [qa(401, "union", ("a",)), qa(402, "union", ("b",))]}
+        parents = {"401": {"33"}, "402": {"55"}}
+        for spares, total in (([qa(403, "intersection"), qa(404), qa(405)], 2), ([qa(404), qa(405)], 1)):
+            plan = [(1, qa(0, "union"))] + [(1, qa(i)) for i in range(1, 400)]
+            _mix_refusals(plan, grouped, parents, set(), {1: spares}, 42, 10)
+            self.assertEqual(plan[0], (1, qa(0, "union")))
+            self.assertEqual(sum(q.kind in ("union", "intersection") and not q.required_events
+                                 for _, q in plan), total)
+            self.assertEqual(len({q.qid for _, q in plan}), 400)
+            self.assertTrue({"33", "55"}.isdisjoint(q.qid for _, q in plan))
 
     def test_stage2_reads_legacy_and_batched_ids(self):
         self.pools(16, 8)
@@ -322,7 +454,11 @@ class GrpoBatches(unittest.TestCase):
             reward = float(index % 2 if index % 128 < 8 and index // 128 != 2 else 0)
             return SimpleNamespace(samples=[Turn("test", [3, 5, 6], [7 + index % 2])], total=reward)
 
-        with patch.object(train_grpo, "rollout", new=sample), \
+        def sample_batch(engine, policy, questions, **opts):
+            self.assertEqual(len(questions), 128)
+            return [sample(engine, policy, question) for question in questions]
+
+        with patch.object(train_grpo, "rollout_batch", new=sample_batch), \
                 patch.object(train_grpo, "score", new=lambda ep, *a, **kw: ep):
             self.cli(output, "--steps", "5", "--batch_size", "16", "--save-every", "2")
             self.assertEqual(len(samples), 5 * 16 * 8)

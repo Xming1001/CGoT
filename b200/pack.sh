@@ -14,6 +14,7 @@ from bi_layer_agent.rollout import E5
 
 root=Path.cwd()
 info=read(STAGE/"zero_leakage_audit.json")
+refresh=read(STAGE/"retention.json").get("refresh")
 if info["scope"]!="final" or info["status"]!="passed":
     raise RuntimeError("Final audit required")
 mixed=info["default_sft"]=="with_no_answer"
@@ -43,8 +44,8 @@ def portable_json(data, archive):
     include(path, archive)
 pkg=root/"bi_layer_agent"
 for module in ("__init__", "schema", "datasets", "hybrid_engine", "bi_layer_graph", "bi_layer_env",
-               "prompts", "reward", "rollout", "preflight", "clean_splits", "zero_leakage_audit",
-               "export_sft", "train_sft", "train_grpo", "eval"):
+               "prompts", "readout", "reward", "rollout", "vllm_policy", "preflight", "clean_splits", "zero_leakage_audit",
+               "export_sft", "train_sft", "train_grpo", "rl_refusal", "eval"):
     include(pkg / f"{module}.py")
 include(pkg/"preflight.json")
 include(pkg/"PROMPT_BILAYER_AGENT.md")
@@ -52,8 +53,14 @@ for fname in ("DESIGN.md","docs/TimelineKGQA-LICENSE.md","docs/bi_layer_agent_ov
               "b200/run.sh","b200/requirements.txt","b200/README.md"):
     include(root/fname)
 include(root/"b200/README.md", "README.md")
-if mixed:
-    include(pkg/"derived_cron.py")
+include(pkg/"derived_cron.py")
+refusals = Path(os.environ.get("BILAYER_RL_REFUSAL_DIR", STAGE / "rl_refusal")).expanduser()
+rl_info = None
+if refusals.exists() or os.environ.get("BILAYER_RL_REFUSAL_DIR"):
+    from bi_layer_agent.rl_refusal import audit as audit_rl
+    rl_info = audit_rl(STAGE, refusals)
+    for part in ("cron.jsonl", "proofs.jsonl", "audit.json"):
+        include(refusals / part, "bi_layer_agent/runs/stage1/rl_refusal/" + part)
 for physical in info["physical_files"].values():
     physical.pop("resolved", None)
 portable_json(info,"bi_layer_agent/runs/stage1/zero_leakage_audit.json")
@@ -125,7 +132,8 @@ target.with_suffix(".partial").replace(target)
 archive_sha=sha(target)
 (destination/inventory_name).write_text(json.dumps({"archive":target.name, "sha256":archive_sha,
     "default_sft":info["default_sft"], "rows":info["combined_sft" if mixed else "final_sft"]["rows"],
-    "test_counts":test_counts,"icews":icews,"bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
+    "test_counts":test_counts,"icews":icews,"rl_refusal":rl_info,"sft_refresh":refresh,
+    "bytes":target.stat().st_size,"files":inventory},indent=2)+"\n")
 (destination/(target.name+".sha256")).write_text(f"{archive_sha}  {target.name}\n")
 print("Packaged", len(manifest), "files plus SHA256SUMS.", target.name, target.stat().st_size, archive_sha)
 PY

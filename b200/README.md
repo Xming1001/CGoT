@@ -16,6 +16,8 @@
 
 CRON 的 951 条含 880 条官方原题和 71 条审核通过的派生拒答。ICEWS 只用于域外测试，不参加 SFT、GRPO 或选模。两套 GRPO 均在线采样，无需调教师 API 或提前生成轨迹。
 
+**默认 GRPO 题目构成**（本包，种子 42）为 MultiTQ 8,000 道官方题、CRON 7,960 道官方题加 40 道独立拒答（0.5%）。交集和并集两类合计 40 道正例、40 道拒答。两套都用纯官方数据做对照时，先设置 `export SFT_SOURCE=official GRPO_SOURCE=official`，再从基座分别训练。
+
 ### 1. 解压、放置模型和安装环境
 
 在存放压缩包及其校验文件的目录执行，使用空的解压位置。以下命令适用于 Bash 和 Python 3.10 或 3.11。训练和评测命令请在已经分配的 B200 作业或容器中执行。
@@ -41,9 +43,11 @@ python -m pip install --upgrade pip
 python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r b200/requirements.txt
 export PYTHON_BIN="$(command -v python)"
-export SFT_SOURCE=auto PROMPT_VARIANT=standard
+export SFT_SOURCE="${SFT_SOURCE:-auto}" PROMPT_VARIANT=standard
 export GRPO_STEPS=500 GRPO_BATCH_SIZE=16 GRPO_GROUP_SIZE=8 GRPO_SAVE_EVERY=100
 export GRPO_FULL_POOL=0
+export GRPO_SOURCE="${GRPO_SOURCE:-auto}"
+export GRPO_ROLLOUT_BACKEND=auto GRPO_MICRO_BATCH_SIZE=4 GRPO_REF_BATCH_SIZE=8
 bash b200/run.sh check "$BASE"
 ```
 
@@ -86,6 +90,8 @@ bilayer_b200/
 │   └── e5-base-v2/                             # 已打包的词表检索器
 ├── bi_layer_agent/
 │   ├── train_sft.py, train_grpo.py, eval.py    # 训练与评测入口
+│   ├── rollout.py, vllm_policy.py              # 批量环境交互和 vLLM 权重同步
+│   ├── readout.py, rl_refusal.py               # 图读出与独立的 CRON 拒答审计
 │   ├── preflight.json                           # 冻结的格式提示
 │   └── runs/
 │       ├── stage1/
@@ -96,7 +102,8 @@ bilayer_b200/
 │       │   │   ├── {multitq,cron}.sft.jsonl     # 官方 SFT 来源题表
 │       │   │   ├── {multitq,cron}.rl_s{1,2}.jsonl
 │       │   │   └── grpo_plan.json               # 显式全池模式的审计上限
-│       │   ├── derived/                         # 拒答父记录、证明和回执
+│       │   ├── derived/                         # SFT 拒答父记录、证明和回执
+│       │   ├── rl_refusal/{cron.jsonl,proofs.jsonl,audit.json}  # RL 专用候选、证明与锁
 │       │   └── dev600.jsonl, multitq.dev.jsonl, cron.dev.jsonl
 │       └── tempr1_clean/test/{multitq,cron}.historical.json
 ├── Temp-R1-vllm085/
@@ -122,7 +129,7 @@ bilayer_b200/
 |---|---|---|---|
 | 官方训练来源核验 | `MultiTQ/train_MULTITQ.json` | `TimelineKGQA/unified_kg_cron_questions_train.json` | 不参与 |
 | SFT 更新 | `with_no_answer/sft.standard.jsonl` 中的 `multitq` | 同一完整文件中的 `cron`，含派生拒答 | 不参与 |
-| 在线 GRPO 更新 | `strict/multitq.rl_s1.jsonl` 和 `multitq.rl_s2.jsonl` | `strict/cron.rl_s1.jsonl` 和 `cron.rl_s2.jsonl` | 不参与 |
+| 在线 GRPO 更新 | `strict/multitq.rl_s1.jsonl` 和 `multitq.rl_s2.jsonl` | `strict/cron.rl_s1.jsonl` 和 `cron.rl_s2.jsonl`，默认按比例选入 `rl_refusal/cron.jsonl` 的题目 | 不参与 |
 | 检索图谱 | `corpus/full_kg.jsonl` | `corpus/unified_kg_cron.csv` | `icews-actor-official-*/unified_kg_icews_actor.csv` |
 | 验证选模 | `multitq.dev.jsonl`，取自 `MultiTQ/dev.json` | `cron.dev.jsonl`，取自 `unified_kg_cron_questions_all.json` 的 validation 划分 | 不参与 |
 | 最终测试 | `MultiTQ/test.json` | `TimelineKGQA/test_cron_questions.json` | `icews-actor-official-*/test_icews_actor_questions.json` |
@@ -143,16 +150,37 @@ bilayer_b200/
 
 域内双口径复用相同预测。Clean Test 仅移除冻结的历史重题，MultiTQ 1 道、CRON 165 道。ICEWS 使用 108,005 条图谱事实。程序从 `preflight.json` 加载既有格式提示，评测时无需提供 ICEWS 训练题或单独的实体映射表。
 
+### 图读出与纠错
+
+模型通过 `probe` 查单边、`slice` 筛选、`evolve` 绑定证据。最终可以提交文本或符号操作。例如 `<answer>{"op":"project","var":"?x"}</answer>` 返回完整去重实体集合，`<answer>{"op":"intersection","edges":["e1","e2"]}</answer>` 计算共同区间。原始时间标签保留在证据和状态中。可修正错误会收到 `<error>`，每题最多两次，每次占用一轮。最终答案完全正确且通过溯源时免扣纠错分，其他情况每次扣 0.03。详细操作见包根目录的 `DESIGN.md`。
+
+本包中的 1,756 条 SFT 均从原始动作在新版环境中离线重放。检索统一为 `probe` 和 `slice`，环境重新生成全部证据和图状态。仅在绑定图的读出与原文等价、终态计分和证据溯源满分、全新环境重放一致时改写最终动作。不能确认等价的回答和原有拒答保留文本。标准版与精简版共享同一组动作和回执。每轮保留原有摘要，只有 assistant 内容参与损失。
+
+GRPO 对未通过溯源的答案只保留 10% 的答案分。图进度只统计终态仍有证据的不同 `BOUND` 边及时间窗口收紧情况。有答案时误报 `No Answer` 或 `null` 会失去格式分和进度分，并额外扣 0.10。正确拒答仍按答案和证据计分。
+
+可在 GRPO 的 `training.jsonl` 查看 `symbolic_answers`、`soft_errors`、`recovered_episodes`、`grounded_refusals` 与 `false_refusals`。评测报告的 `false_refusal_rate` 以有答案的题数为分母。
+
 ### GRPO 调度与中断续跑
 
-每个数据集独立按 **500 × 16 × 8** 调度。`check` 和 `grpo` 使用相同的环境变量。`GRPO_STEPS=500` 控制批次数，`GRPO_BATCH_SIZE=16` 控制每批题数，`GRPO_GROUP_SIZE=8` 控制每题轨迹数，`GRPO_SAVE_EVERY=100` 控制保存间隔。`check` 输出的 `total_questions`、`unique_ids` 和 `unique_questions` 应均为 8,000，`total_rollouts` 应为 64,000。调度只读已审计的 `strict/` 题表，跨阶段无放回。
+每个数据集独立按 **500 × 16 × 8** 调度。`check` 和 `grpo` 使用相同的环境变量。`GRPO_STEPS=500` 控制批次数，`GRPO_BATCH_SIZE=16` 控制每批题数，`GRPO_GROUP_SIZE=8` 控制每题轨迹数，`GRPO_SAVE_EVERY=100` 控制保存间隔。`check` 输出的 `total_questions`、`unique_ids` 和 `unique_questions` 应均为 8,000，`total_rollouts` 应为 64,000。两阶段跨题号与规范化题干去重。
+
+`GRPO_SOURCE=auto` 在本包的 CRON 默认课程中，从独立审计的 160 道候选里无放回选入 40 道拒答。目标数为总题数乘以 0.5% 后向下取整，按阶段题数分配。默认每个拒答批次只有 1 道拒答，相邻间隔 12 或 13 批。选择时优先避免事件复用，未选中的候选不会产生 rollout。40 道拒答共用到 100 个不同的事件，各出现一次。它们的 100 道物理 train 父题均从此次调度中排除。
+
+| CRON 默认课程 | 总题数 | 官方题 | 其中交集和并集正例 | 派生拒答 |
+|---|---:|---:|---:|---:|
+| 第一阶段 | 3,200 | 3,184 | 16 | 16 |
+| 第二阶段 | 4,800 | 4,776 | 24 | 24 |
+
+种子 42 下，原先的 38 道交集和并集正例保留原位置，另从未使用的官方难题中补入 2 道。1:1 指这两类运算的合计比例，各细分桶可能不同。修改种子或批量后按实际可用题补正例，保留原抽中的正例。`check` 按阶段、难度和运算报告 `positive_interval_buckets` 与 `refusal_buckets`。检查 `refusals_by_stage`、`refusal_batch_gaps`、`refusal_distinct_events`、`max_refusal_event_uses` 可核对题数、批次间隔与事件复用。
+
+只消融 GRPO 拒答时，使用同一份 SFT 检查点，设置 `GRPO_SOURCE=official`，另选新的 GRPO 输出目录。此模式恢复原始官方抽样，CRON 为 8,000 道官方题。显式设 `GRPO_SOURCE=with_no_answer` 要求 CRON 拒答池齐备。全池调度和 MultiTQ 只使用官方题。续跑须保持题源、种子和批次配置一致。
 
 | 阶段 | 步数范围 | 难题 | 简单题 | 在线轨迹 |
 |---|---:|---:|---:|---:|
 | Stage 1 | 1–200 | 3,200 | 0 | 25,600 |
 | Stage 2 | 201–500 | 3,360 | 1,440 | 38,400 |
 
-每题在自己的 8 条轨迹内归一化优势。组内奖励完全相同的题不参与梯度计算。其余题按轨迹的动作数平均损失，逐动作反向传播，整批只裁剪一次梯度并更新一次。全批零优势时记录 `updated=false`，不执行优化器更新，也不补抽题。`bilayer.json` 的 `steps` 记录已处理批次，`updated_steps` 记录实际更新次数。
+每题在自己的 8 条轨迹内计算优势 `A = (R - 组内均值) / max(组内样本标准差, 0.25)`，组内同分的题跳过。前缀一致的多轮历史合并为一条序列，只计算模型生成的动作 token 的损失。先对每轮 token 取平均，再对各轮、各轨迹、各有效题取平均。默认单次前向且关闭 dropout 时复用当前策略的 `logp.detach()` 作为旧策略。整批只裁剪一次梯度并更新一次。全批零优势时记录 `updated=false`，不执行优化器更新，也不补抽题。`bilayer.json` 的 `steps` 记录已处理批次，`updated_steps` 记录实际更新次数。
 
 默认在 GRPO 输出目录下生成 `step-100/`、`step-200/`、`step-300/`、`step-400/`、`step-500/`。每份均含完整权重、分词器、`bilayer.json` 和截至该步的 `training.jsonl`。最后还会在输出根目录保存最终模型，请预留六份 GRPO 权重的空间。`GRPO_SAVE_EVERY=0` 可关闭中间保存。
 
@@ -164,18 +192,38 @@ GRPO_RESUME_FROM="$MT/grpo/step-200" bash b200/run.sh grpo "$MT/sft" multitq "$M
 
 可选的 `GRPO_FULL_POOL=1` 对应 Python 的 `--full-pool`，按 `strict/grpo_plan.json` 的题数上限取完整批次。16 题一批时，MultiTQ 为 7,827 步、125,232 题，CRON 为 914 步、14,624 题。复现旧版单题调度上限可同时设置 `GRPO_BATCH_SIZE=1`，分别抽 125,244 和 14,628 题。常规实验沿用默认的 `GRPO_FULL_POOL=0`。
 
+### 批量采样与显存配置
+
+开发集和测试集共用批量评测入口。默认 `EVAL_BACKEND=auto`，适配时由 vLLM 直接加载一份检查点，其他环境用 HF 分批生成。显式指定 `EVAL_BACKEND=vllm` 可要求使用 vLLM。推理引擎启动后的异常直接报错。一次推进最多 `EVAL_BATCH_SIZE=128` 道题，HF 每次生成上限为 `EVAL_HF_BATCH_SIZE=8`。评测的 vLLM 显存占比由 `EVAL_VLLM_MEMORY_FRACTION=0.8` 单独控制。预测按原题顺序保存，`report.json` 记录实际的 `eval_backend`、`eval_batch_size` 和 `query_device`。域内的两种计分口径使用同一份预测。
+
+每步先为 16 道题各创建 8 个独立图环境。首轮一起提交 128 个请求，后续每轮只提交未结束的轨迹。每个动作之后都由环境执行检索或更新图。历史保留实际采样的 token ID，避免重新编码特殊分隔符导致整批退出。协议错误只影响对应轨迹。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---:|---|
+| `GRPO_ROLLOUT_BACKEND` | `auto` | 在单卡全参、`cuda:0`、vLLM 0.11.x 且分配器兼容时选 `vllm`，其余配置选 `hf`。显式指定 `vllm` 可在配置不兼容时直接报错 |
+| `VLLM_MEMORY_FRACTION` | 0.25 | vLLM 显存预算占整卡的比例。需为策略、参考模型、优化器和 E5 留出空间 |
+| `VLLM_MAX_MODEL_LEN` | 16384 | vLLM 单条序列的上下文上限，同时受模型自身上限约束。已无生成空间的轨迹按协议错误结束 |
+| `GRPO_HF_BATCH_SIZE` | 8 | HF 后端按提示长度分批，每批最多生成的序列数 |
+| `GRPO_MICRO_BATCH_SIZE` | 4 | 策略每次前向和反向的序列数 |
+| `GRPO_REF_BATCH_SIZE` | 8 | 冻结参考模型每次无梯度前向的序列数 |
+| `BILAYER_RETRIEVER_DEVICE` | 跟随 `DEVICE` | E5 建索引后常驻该设备，支持原生 BF16 的 GPU 使用 BF16。可设 `cpu` 使用 FP32。FAISS 及最多 131,072 个查询向量留在主机内存 |
+
+B200 建议在作业中只暴露一张 GPU，使用随包依赖。脚本按 [vLLM 0.11.0 的依赖](https://github.com/vllm-project/vllm/blob/v0.11.0/requirements/cuda.txt) 配合 PyTorch 2.8。使用 [vLLM 睡眠模式](https://docs.vllm.ai/en/v0.11.0/features/sleep_mode.html) 时，请在启动进程前从 PyTorch 分配器配置中移除 `expandable_segments:True`。每批采样前在同一进程同步当前策略权重，再启用 KV 缓存。采样结束执行 `sleep(level=2)` 释放推理权重和缓存，然后由 PyTorch 更新参数。同步缺失权重时立即报错，避免用过期策略采样。
+
+`check` 报告所选后端并在选中 vLLM 时检查 Python 接口，不分配推理引擎。正式作业可从 `training.jsonl` 读取 `rollout_backend`、`rollout_seconds`（含同步、交互和评分）、`update_seconds`、`generated_tokens`、`action_turns` 和 `protocol_errors`。显存紧张时先调低对应阶段的微批量，保持 16 题和每题 8 条轨迹不变。需要更早保存时可设 `GRPO_SAVE_EVERY=25`，只有日志无法恢复模型权重。
+
 ## 训练参数和资源
 
 - 本版默认使用全参数 BF16，优化器维护 FP32 主权重。SFT 默认 1 轮，8 次梯度累积。每轮只监督 assistant 的思考摘要和动作，系统提示、用户问题、图状态与证据均被掩码。
 - GRPO 策略全参更新，计算 KL 使用冻结的同源 SFT 参考模型。每题 8 条轨迹，每条最多 10 轮。默认每步 16 题、共 500 步，每 100 步保存完整权重。
 - 本版候选题池为 MultiTQ 385,292 道、CRON 14,838 道，每套默认各抽 8,000 道。旧版未扩容的 CRON 题表容量不足，需使用新版完整包。在线轨迹量为计划值，训练结束后可从各自的 `training.jsonl` 统计实际更新。
-- 每个语料都要保留 SFT 和 GRPO 两套检查点。GPU 用于模型计算及 E5 词表建索引，在线查询与 FAISS 检索在 CPU 进行。默认 `DEVICE=cuda:0`，使用作业分配的可见设备编号。
+- 每个语料都要保留 SFT 和 GRPO 两套检查点。默认 `DEVICE=cuda:0`，使用作业分配的可见设备编号。E5 在该设备上编码查询，FAISS 在 CPU 检索。
 
 ## 对照实验和常见问题
 
 | 需求 | 做法 |
 |---|---|
-| 只使用官方训练轨迹 | 对相应的 SFT 命令设置 `SFT_SOURCE=official`，MultiTQ 805 条、CRON 880 条 |
+| 全程只用官方训练题 | 设置 `SFT_SOURCE=official GRPO_SOURCE=official`，SFT 为 MultiTQ 805 条、CRON 880 条 |
 | 比较精简系统提示 | 对 SFT 命令设置 `PROMPT_VARIANT=compact`，GRPO 和评测从检查点继承 |
 | 修改学习率或累计步数 | 设置 `SFT_LR`、`SFT_EPOCHS`、`SFT_ACCUM` 或 `GRPO_LR` |
 | 缺少审计锁或 E5 | 核对当前目录含 `SHA256SUMS`、`bi_layer_agent/runs/stage1/zero_leakage_audit.json` 和 `models/e5-base-v2/`，从本版完整包重新解压 |
@@ -193,6 +241,12 @@ export BILAYER_RUNS="$PWD/bi_layer_agent/runs"
 export BILAYER_STAGE_DIR="$BILAYER_RUNS/stage1/rl_expanded"
 export BILAYER_E5="$PWD/models/e5-base-v2"
 export BILAYER_PACKAGE_DIR="$PWD/outputs/b200"
+export BILAYER_RL_REFUSAL_DIR="$BILAYER_STAGE_DIR/rl_refusal"
+# 已完成含拒答 SFT 终审后，首次建立独立 RL 候选。也可将上面的路径指向既有候选目录。
+if [[ ! -d "$BILAYER_RL_REFUSAL_DIR" ]]; then
+    python -B -m bi_layer_agent.rl_refusal --root "$BILAYER_STAGE_DIR" --folder "$BILAYER_RL_REFUSAL_DIR" --build
+fi
+python -B -m bi_layer_agent.rl_refusal --root "$BILAYER_STAGE_DIR" --folder "$BILAYER_RL_REFUSAL_DIR"
 bash b200/pack.sh
 ```
 

@@ -23,8 +23,8 @@ LIMIT = 50_000_000
 IMAGE = "docs/bi_layer_agent_overview.jpg"
 # Byte-for-byte matches to the two student exports from the final provenance audit.
 PUBLIC_SFT = {
-    "sft/with_no_answer/sft.standard.jsonl": "a1b291f4ff8f58fc6a7e66cf5bb403af10280fcf3ef8f184be215f7530b1023e",
-    "sft/with_no_answer/sft.compact.jsonl": "3335dfa161bd4ac4bf5569acaf66202b648eddd66aad24303d53c0b8866e43ea",
+    "sft/with_no_answer/sft.standard.jsonl": "17edb59a00e1a948307cf9a5f559bd390d611fca0b23a25eb2ea4d0c12817144",
+    "sft/with_no_answer/sft.compact.jsonl": "5ce02db17c381c3cabbe219b287f92be9a3e8757612cc9d0d73797cd14b2801c",
 }
 ALLOWED_JSON = {
     "bi_layer_agent/preflight.json",

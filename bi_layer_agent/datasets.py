@@ -20,7 +20,6 @@ CORPUS = Path(os.environ.get("BILAYER_CORPUS", BASE / "corpus")).expanduser().re
 RUNS = Path(os.environ.get("BILAYER_RUNS", ROOT / "bi_layer_agent/runs")).expanduser().resolve()
 TIMELINE = DATA / "TimelineKGQA"
 DATASETS = ("multitq", "cron", "icews")
-LABELS = {"beginning of time": "-inf", "end of time": "+inf"}
 
 
 def paths(dataset, split):
@@ -57,8 +56,8 @@ def rows(path, split=None):
 
 
 def date_label(value):
-    text = str(value).strip()
-    return LABELS.get(text.casefold(), text)
+    """Keep the source spelling. Only schema._endpoint maps it to an ordinal."""
+    return str(value)
 
 
 def load_facts(path, *, rejected=None, rejected_rows=None):
@@ -107,6 +106,8 @@ class QA:
     hint: str = ""
     level: str = ""
     null_answer: bool = False
+    # Only used by the terminal verifier. Never included in the policy context.
+    required_events: tuple[str, ...] = ()
 
 
 def is_null_answer(row):

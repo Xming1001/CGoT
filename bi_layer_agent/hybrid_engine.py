@@ -6,7 +6,9 @@ import unicodedata
 from collections import defaultdict
 from functools import lru_cache
 from itertools import product
+from weakref import proxy
 
+from .prompts import MODES
 from .schema import NEG_INF, POS_INF, parse_condition
 
 
@@ -18,11 +20,29 @@ class _E5:
     """One encoder, two distinct FAISS vocabulary indices. No fact text is encoded."""
 
     def __init__(self, name, device, batch_size):
+        import torch
         from transformers import AutoModel, AutoTokenizer
-        self.device = device or "cpu"
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device or "cpu")
+        dtype = torch.float32
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                if torch.cuda.is_bf16_supported(including_emulation=False):
+                    dtype = torch.bfloat16
         self.batch_size = batch_size
         self.tokenizer = AutoTokenizer.from_pretrained(name)
-        self.model = AutoModel.from_pretrained(name).to(self.device).eval()
+        self.model = AutoModel.from_pretrained(name).to(self.device, dtype=dtype).eval()
+
+        # Share one cache across both vocabularies without keeping old encoders
+        # alive. 131072 x 768 FP32 components occupy at most 384 MiB on the host.
+        encoder = proxy(self)
+
+        @lru_cache(maxsize=131072)
+        def query(text):
+            return encoder.encode([text], "query: ").copy()
+
+        self.query = query
 
     def encode(self, words, prefix):
         import torch
@@ -34,10 +54,6 @@ class _E5:
             mask = batch["attention_mask"].unsqueeze(-1)
             pooled = (hidden * mask).sum(1) / mask.sum(1).clamp(min=1)
             return torch.nn.functional.normalize(pooled, dim=1).cpu().numpy()
-
-    @lru_cache(maxsize=1024)
-    def query(self, text):
-        return self.encode([text], "query: ")
 
 
 class _Vocabulary:
@@ -66,6 +82,8 @@ class _Vocabulary:
         exact = set(self.exact.get(" ".join(parts), ()))
         if subset is not None:
             candidates = {self.ids[w] for w in subset}
+            if not candidates:
+                return []
         else:
             candidates = exact.union(*(self.inverted.get(t, ()) for t in bag))
         query = None
@@ -100,16 +118,12 @@ class VocabGrounder:
         encoder = _E5(model_name, device, batch_size) if model_name else None
         self.entities = _Vocabulary(entities, encoder)
         self.relations = _Vocabulary(relations, encoder)
-        # Only the one-time vocabulary build can use an accelerator. Both
-        # IndexFlatIP indices and all subsequent query encodings live on CPU.
-        if encoder is not None and str(encoder.device) != "cpu":
+        # Release temporary indexing buffers before the rollout engine starts.
+        # Keep E5 on its device. FAISS consumes only the normalized CPU vectors.
+        if encoder is not None and encoder.device.type == "cuda":
             import torch
-            build_device = torch.device(encoder.device)
-            encoder.model.cpu()
-            encoder.device = "cpu"
-            if build_device.type == "cuda":
-                with torch.cuda.device(build_device):
-                    torch.cuda.empty_cache()
+            with torch.cuda.device(encoder.device):
+                torch.cuda.empty_cache()
 
     def ground_entity(self, mention, top_k=8):
         return self.entities.rank(mention, top_k=top_k)
@@ -191,8 +205,6 @@ class HybridEngine:
                 edge.rel = ranked[0][0]
 
     def _pair(self, edge, static):
-        if edge.subj.startswith("?") or edge.obj.startswith("?"):
-            raise ValueError("probe_pair requires two mentions")
         k = 1 if static else 8
         left = self.grounder.ground_entity(edge.subj, k)
         right = self.grounder.ground_entity(edge.obj, k)
@@ -204,8 +216,6 @@ class HybridEngine:
                 yield s, direction, rel, o, (ss + os) / 2, facts
 
     def _entity(self, edge, static):
-        if edge.subj.startswith("?") == edge.obj.startswith("?"):
-            raise ValueError("probe_entity requires one unknown endpoint")
         known, var = ((edge.obj, edge.subj) if edge.subj.startswith("?")
                       else (edge.subj, edge.obj))
         hits = ([(known, 1.0)] if known in self.entity_rel_groups else
@@ -238,10 +248,13 @@ class HybridEngine:
                 if (f.subj, f.rel, f.obj) == (s, r, o)], "out"
 
     def retrieve(self, graph, payload, *, static=False):
-        key, mode = payload["edge_id"], payload["mode"]
+        key, mode = payload["edge_id"], MODES.get(payload["mode"])
         if not isinstance(key, str) or key not in graph.edges or graph.edges[key].status == "PRUNED":
             raise ValueError(f"edge_id={key} must refer to a live edge in the current graph")
         edge = graph.edges[key]
+        variables = sum(v.startswith("?") for v in (edge.subj, edge.obj))
+        if variables == 2:
+            raise ValueError("Probe or slice needs at least one known endpoint")
         window = graph.compute_active_window(key)
         filters = _filters(payload)
 
@@ -253,7 +266,7 @@ class HybridEngine:
 
         cache, directions = {}, {}
         lines = [f"Active Window: {window.describe()}"] if graph.timeline_enabled else []
-        if mode == "slice_timeline":
+        if mode == "slice":
             source, direction = self._slice_source(graph, edge, payload.get("group_id"))
             results = [f for f in source if matches(f)]
             orders = {"te_desc": lambda f: -f.span.te, "ts_asc": lambda f: f.span.ts,
@@ -281,8 +294,8 @@ class HybridEngine:
             note = _boundary_note((f for f in source if not window.allows(f.span)), window, direction)
             if note:
                 lines.append(note)
-        elif mode in ("probe_entity", "probe_pair"):
-            is_pair = mode == "probe_pair"
+        elif mode == "probe":
+            is_pair = variables == 0
             groups = list((self._pair if is_pair else self._entity)(edge, static))
             if static:
                 direction = "in" if edge.subj.startswith("?") else "out"

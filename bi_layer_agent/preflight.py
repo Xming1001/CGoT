@@ -121,16 +121,16 @@ def _cron_audit(excluded, rejected_rows, events, matched):
                 "id", "subject", "predicate", "object", "start_time", "end_time")})
         for field in ("start_time", "end_time"):
             raw = date_label(row[field])
-            if raw in ("-inf", "+inf"):
-                endpoints["open"] += 1
-                continue
             try:
                 value = parse_span(raw).ts
+                if value in (NEG_INF, POS_INF):
+                    endpoints["open"] += 1
+                    continue
                 year, month, day = date_parts(raw)
             except ValueError:
                 endpoints["invalid_date"] += 1
                 continue
-            widths[str(len(raw.lstrip("+-").split("-", 1)[0]))] += 1
+            widths[str(len(raw.strip().lstrip("+-").split("-", 1)[0]))] += 1
             endpoints["negative_year"] += year < 0
             endpoints["zero_month"] += month == 0
             endpoints["zero_day"] += day == 0

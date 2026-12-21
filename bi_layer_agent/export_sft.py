@@ -16,7 +16,8 @@ from .bi_layer_env import BiLayerEnv
 from .clean_splits import TASKS, absent, bucket, check, fingerprint, jsonlines, key, read, uid, write
 from .datasets import answer_list, format_key, load_facts, load_questions, paths
 from .hybrid_engine import HybridEngine
-from .prompts import STUDENT_PROMPTS, SYSTEM_PROMPT, has_think, parse_action
+from .prompts import LEGACY_PROMPTS, STUDENT_PROMPTS, SYSTEM_PROMPT, has_think, parse_action
+from .readout import readout
 from .reward import metrics, normalize, parse_answer
 from .rollout import E5
 from .zero_leakage_audit import STAGE, audit, digest, save_json, verify_lock
@@ -29,6 +30,20 @@ def strict_rows(root, name):
     path = root / "strict" / f"{name}.sft.jsonl"
     verify_lock(root, path)
     return {uid(r): r for r in jsonlines(path)}
+
+
+def prompt_family(variant, text):
+    """Resolve the exact source template before reconstructing any replay digest."""
+    for family in (LEGACY_PROMPTS, STUDENT_PROMPTS):
+        if variant in family and family[variant] == text:
+            return family
+    raise ValueError("Unexpected student prompt")
+
+
+def prompt_file_family(path, variant):
+    raw = path.read_bytes().decode("utf-8")
+    check(raw.endswith("\n"), "Incomplete student prompt file")
+    return prompt_family(variant, raw[:-1])
 
 
 def check_messages(messages, prompt, question):
@@ -50,14 +65,15 @@ def check_messages(messages, prompt, question):
             last = tag
         if role == "user" and i > 1:
             wrapper = "evidence" if last == "retrieve" else "gq_state"
-            check(text.startswith("<" + wrapper + " ") and text.endswith("</" + wrapper + ">"),
+            check("<error>" not in text and text.startswith("<" + wrapper + " ")
+                  and text.endswith("</" + wrapper + ">"),
                   "Incorrect environment wrapper")
     return value
 
 
 def replay_candidate(engine, tokenizer, qa, row, proof=None):
     from .sft_data_gen import _replay, inspect_episode
-    episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10)
+    episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10, max_retries=0)
     episode.reset(qa.question, qa.hint)
     check_messages(row["messages"], SYSTEM_PROMPT, episode.messages[1]["content"])
     steps = []
@@ -75,6 +91,10 @@ def replay_candidate(engine, tokenizer, qa, row, proof=None):
     check(not failures, "Rejected on replay " + ",".join(failures))
     check(info["exact_set_em"] == info["f1"] == info["outcome"] == info["gate"] == 1,
           "A gate did not pass")
+    if episode.readout_spec is not None:
+        values = readout(episode.graph, episode.readout_spec)
+        check(values == parse_answer(episode.answer, episode.graph), "Inconsistent symbolic readout")
+        info["readout_values"] = values
     if proof is not None:
         from .derived_cron import bound_events
         bound = sorted("|".join(e) for e in bound_events(episode.graph))
@@ -152,7 +172,7 @@ def inspect_first16(root, engine, tokenizer, questions):
         row = original[item["log_line"] - 1]
         qa = questions[row["id"]]
         check(row["id"] == item["id"] and row["sample"] == item["sample"], "Wrong historic attempt")
-        episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10)
+        episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10, max_retries=0)
         episode.reset(qa.question, qa.hint)
         for m in row["messages"][2::2]:
             episode.step(m["content"])
@@ -254,6 +274,8 @@ def review_corpus(root, name, phase, device, model):
                              "sample": row["sample"], "corrected": info["corrected"],
                              "messages": row["messages"], "candidate_sha256": digest(row),
                              "replay_ok": True, "exact_set_em": 1.0, "set_f1": 1.0, "grounded": 1.0})
+            if "readout_values" in info:
+                accepted[-1]["readout_values"] = info["readout_values"]
             if derived:
                 accepted[-1].update(phase="derived", bound_events_sha256=info["bound_events_sha256"])
             break
@@ -284,7 +306,7 @@ def review_corpus(root, name, phase, device, model):
 
 def export_row(item, variant):
     messages = [dict(m, loss_mask=int(m["role"] == "assistant")) for m in item["messages"]]
-    messages[0]["content"] = STUDENT_PROMPTS[variant]
+    messages[0]["content"] = prompt_family("standard", messages[0]["content"])[variant]
     meta = {k: item[k] for k in ("id", "dataset", "sft_key", "source", "split", "bucket",
                                 "corrected", "phase", "sample")}
     return dict(meta, prompt_variant=variant, messages=messages, loss_mask=[m["loss_mask"] for m in messages])
@@ -398,7 +420,10 @@ def export(root):
         retained = prefix + extra
     else:
         random.Random(20261215).shuffle(retained)
-    for variant in STUDENT_PROMPTS:
+    templates = prompt_family("standard", retained[0]["messages"][0]["content"])
+    check(all(r["messages"][0]["content"] == templates["standard"] for r in retained),
+          "Export each source protocol in a separate audited directory")
+    for variant in templates:
         path = root / "strict" / f"sft.{variant}.jsonl"
         temp = path.with_suffix(".candidate")
         write(temp, (export_row(r, variant) for r in retained))
@@ -407,7 +432,7 @@ def export(root):
             verify_lock(old, baseline, final=True)
             check(temp.read_bytes().startswith(baseline.read_bytes()), "v1 export changed")
         temp.replace(path)
-        (root / f"student.{variant}.txt").write_text(STUDENT_PROMPTS[variant] + "\n", encoding="utf-8")
+        (root / f"student.{variant}.txt").write_text(templates[variant] + "\n", encoding="utf-8")
     # The portable receipt log avoids moving API ledgers or rejected attempts.
     receipts = []
     for r in retained:
@@ -428,7 +453,8 @@ def export(root):
 def audit_dialogue(sample, receipt, src, variant, inputs):
     """Verify a student dialogue against its own source and replay evidence."""
     name = sample["dataset"]
-    system = STUDENT_PROMPTS[variant]
+    templates = prompt_family(variant, sample["messages"][0]["content"])
+    system = templates[variant]
     check(all(sample[k] == receipt[k] for k in ("source", "dataset", "id", "sft_key", "split",
                                                  "bucket", "phase", "sample", "corrected")),
           "Replay receipt metadata mismatch")
@@ -445,12 +471,18 @@ def audit_dialogue(sample, receipt, src, variant, inputs):
     q = src["question"] + (f"\nAnswerFormatHint: {hint}" if hint else "")
     value = check_messages(sample["messages"], system, q)
     canonical = [{"role": m["role"], "content": m["content"]} for m in sample["messages"]]
-    canonical[0]["content"] = SYSTEM_PROMPT
+    canonical[0]["content"] = templates["standard"]
     check(digest(canonical) == receipt["messages_sha256"], "Unverified or modified dialogue")
     gold = answer_list(src)
-    # Canonical names can contain commas. A replay has already checked the
-    # binding, so a complete single-name match must stay one prediction.
-    pred = [value] if len(gold) == 1 and normalize(value) == normalize(gold[0]) else parse_answer(value)
+    if isinstance(value, dict):
+        pred = receipt.get("readout_values")
+        check(templates is STUDENT_PROMPTS and isinstance(pred, list) and pred
+              and all(isinstance(x, str) and x.strip() for x in pred) and len(set(pred)) == len(pred),
+              "Missing or invalid replayed readout values")
+    else:
+        check("readout_values" not in receipt, "Literal answer carrying a readout receipt")
+        # A replay has checked the binding. A name containing commas stays one prediction.
+        pred = [value] if len(gold) == 1 and normalize(value) == normalize(gold[0]) else parse_answer(value)
     scores = metrics(pred, gold)
     check(scores["f1"] == scores["exact_set_em"] == 1, "Final answer no longer matches the audited label")
     return pred
@@ -468,13 +500,14 @@ def audit_export(root, manifest, report, texts, ids):
     inputs = read(CALIBRATION)
     texts["sft"].clear()
     ids["sft"].clear()
-    for variant, system in STUDENT_PROMPTS.items():
+    for variant in STUDENT_PROMPTS:
         path = root / "strict" / f"sft.{variant}.jsonl"
         prompt_file = root / f"student.{variant}.txt"
-        check(prompt_file.read_text(encoding="utf-8") == system + "\n", "Unexpected student prompt")
+        system = prompt_file_family(prompt_file, variant)[variant]
         files.extend([path, prompt_file])
         count = 0
         for sample, receipt in zip(jsonlines(path), receipts, strict=True):
+            check(sample["messages"][0]["content"] == system, "Student prompt file differs from sample")
             name, qid = sample["dataset"], sample["id"]
             src = manifest[name, qid]
             audit_dialogue(sample, receipt, src, variant, inputs)

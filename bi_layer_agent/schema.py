@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Literal
 
 NEG_INF, POS_INF = -(10**9), 10**9
+_OPEN_ENDPOINTS = {"-inf": NEG_INF, "+inf": POS_INF,
+                   "beginning of time": NEG_INF, "end of time": POS_INF}
 
 
 def ordinal_day(year: int, month: int, day: int) -> int:
@@ -43,7 +45,7 @@ def shift_years(day: int, years: int) -> int:
 
 def date_parts(raw: str) -> tuple[int, int | None, int | None]:
     """Keep explicit zeros distinct from omitted fields for the data audit."""
-    match = re.fullmatch(r"([+-]?\d+)(?:-(\d{1,2})(?:-(\d{1,2})(?:T00:00:00Z)?)?)?", raw)
+    match = re.fullmatch(r"([+-]?\d+)(?:-(\d{1,2})(?:-(\d{1,2})(?:T00:00:00Z)?)?)?", raw.strip())
     if not match:
         raise ValueError(f"Invalid date {raw!r}")
     month = int(match[2]) if match[2] else None
@@ -54,8 +56,10 @@ def date_parts(raw: str) -> tuple[int, int | None, int | None]:
 
 
 def _endpoint(raw: str, upper: bool) -> int:
-    if raw in ("-inf", "+inf"):
-        return NEG_INF if raw == "-inf" else POS_INF
+    # Normalize a temporary key only. Distinct source labels can share a coordinate.
+    opened = _OPEN_ENDPOINTS.get(raw.strip().casefold())
+    if opened is not None:
+        return opened
     y, month, day = date_parts(raw)
     # Unknown trailing fields (00) have the same precision as omitted fields.
     m = month or (12 if upper else 1)
@@ -69,12 +73,18 @@ class ReversedInterval(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class TimeSpan:
+    """Immutable coordinates for computation and verbatim endpoint text for display."""
+
     ts: int
     te: int
     raw_ts: str
     raw_te: str
 
     def __post_init__(self):
+        if type(self.ts) is not int or type(self.te) is not int:
+            raise TypeError("Expected integer ordinal coordinates")
+        if not isinstance(self.raw_ts, str) or not isinstance(self.raw_te, str):
+            raise TypeError("Expected source endpoint strings")
         if self.ts > self.te:
             raise ReversedInterval("Start date exceeds end date")
         if not NEG_INF <= self.ts <= self.te <= POS_INF:
@@ -89,8 +99,7 @@ class TimeSpan:
 
 
 def parse_span(start: str, end: str | None = None) -> TimeSpan:
-    start = start.strip()
-    end = start if end is None else end.strip()
+    end = start if end is None else end
     return TimeSpan(_endpoint(start, False), _endpoint(end, True), start, end)
 
 
@@ -102,7 +111,7 @@ def parse_condition(condition: str | None) -> Callable[[TimeSpan], bool]:
     if overlap:
         window = parse_span(*overlap.groups())
         return lambda span: span.ts <= window.te and span.te >= window.ts
-    match = re.fullmatch(r"(ts|te)\s*(<=|>=|<|>)\s*(\S+)", condition)
+    match = re.fullmatch(r"(ts|te)\s*(<=|>=|<|>)\s*(.+)", condition)
     if not match:
         raise ValueError("Expected ts/te comparison or overlap [start,end]")
     field_name, op, raw = match.groups()
@@ -143,6 +152,7 @@ class QueryEdge:
     status: EdgeStatus = "DRAFT"
     bindings: list[FoldedTripleBinding] = field(default_factory=list)
     notes: str = ""
+    relation_variable: str | None = None
 
 
 @dataclass
@@ -157,11 +167,27 @@ class TimelineConstraint:
     t_max: str | None = None
     offset_days: int | None = None
     offset_years: int | None = None
+    target_endpoint: Literal["ts", "te"] | None = None
+    ref_endpoint: Literal["ts", "te"] | None = None
+
+    @property
+    def offset_endpoints(self) -> tuple[str, str]:
+        """The legacy boundary-to-boundary gap is the default in either direction."""
+        before = self.ctype == "BEFORE"
+        return (self.target_endpoint or ("te" if before else "ts"),
+                self.ref_endpoint or ("ts" if before else "te"))
 
     def validate_offset(self, question: str) -> None:
         """Check a supplied quantity without inferring constraints from the question."""
         if self.offset_days is not None and self.offset_years is not None:
             raise ValueError("Use only one of offset_days and offset_years")
+        for name in ("target_endpoint", "ref_endpoint"):
+            endpoint = getattr(self, name)
+            if endpoint is not None:
+                if endpoint not in ("ts", "te"):
+                    raise ValueError(f"{name} must be ts or te")
+                if self.offset_days is None and self.offset_years is None:
+                    raise ValueError(f"{name} requires offset_days or offset_years")
         for unit, value in (("day", self.offset_days), ("year", self.offset_years)):
             if value is None:
                 continue

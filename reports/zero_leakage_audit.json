@@ -1,6 +1,6 @@
 {
   "artifact": "summary_only",
-  "snapshot": "with_no_answer_1756_rl_expanded",
+  "snapshot": "with_no_answer_1756_graph_readout",
   "usable_as_training_lock": false,
   "status": "passed",
   "scope": "final",
@@ -147,10 +147,125 @@
     ]
   },
   "release_sha256": {
-    "sft/with_no_answer/sft.standard.jsonl": "a1b291f4ff8f58fc6a7e66cf5bb403af10280fcf3ef8f184be215f7530b1023e",
-    "sft/with_no_answer/sft.compact.jsonl": "3335dfa161bd4ac4bf5569acaf66202b648eddd66aad24303d53c0b8866e43ea"
+    "sft/with_no_answer/sft.standard.jsonl": "17edb59a00e1a948307cf9a5f559bd390d611fca0b23a25eb2ea4d0c12817144",
+    "sft/with_no_answer/sft.compact.jsonl": "5ce02db17c381c3cabbe219b287f92be9a3e8757612cc9d0d73797cd14b2801c"
   },
   "grpo_schedule": {
+    "cron": {
+      "steps": 500,
+      "batch_size": 16,
+      "group_size": 8,
+      "total_questions": 8000,
+      "total_rollouts": 64000,
+      "unique_ids": 8000,
+      "unique_questions": 8000,
+      "stages": {
+        "1/hard": 3200,
+        "2/hard": 3360,
+        "2/easy": 1440
+      },
+      "refusals": 40,
+      "refusals_by_stage": {
+        "1": 16,
+        "2": 24
+      },
+      "refusal_distinct_events": 100,
+      "refusal_event_uses": 100,
+      "max_refusal_event_uses": 1,
+      "refusal_batches": 40,
+      "refusal_batch_gaps": {
+        "12": 20,
+        "13": 19
+      },
+      "refusal_buckets": {
+        "1/complex/intersection": 4,
+        "1/medium/union": 4,
+        "1/complex/union": 4,
+        "1/medium/intersection": 4,
+        "2/medium/intersection": 6,
+        "2/medium/union": 6,
+        "2/complex/union": 6,
+        "2/complex/intersection": 6
+      },
+      "positive_interval_buckets": {
+        "1/medium/union": 7,
+        "1/complex/union": 1,
+        "1/medium/intersection": 7,
+        "1/complex/intersection": 1,
+        "2/medium/intersection": 7,
+        "2/medium/union": 13,
+        "2/complex/union": 4
+      },
+      "official_questions": 7960
+    },
+    "multitq": {
+      "steps": 500,
+      "batch_size": 16,
+      "group_size": 8,
+      "total_questions": 8000,
+      "total_rollouts": 64000,
+      "unique_ids": 8000,
+      "unique_questions": 8000,
+      "stages": {
+        "1/hard": 3200,
+        "2/hard": 3360,
+        "2/easy": 1440
+      },
+      "refusals": 0,
+      "refusals_by_stage": {},
+      "refusal_distinct_events": 0,
+      "refusal_event_uses": 0,
+      "max_refusal_event_uses": 0,
+      "refusal_batches": 0,
+      "refusal_batch_gaps": {},
+      "refusal_buckets": {},
+      "positive_interval_buckets": {},
+      "official_questions": 8000
+    }
+  },
+  "refresh": {
+    "protocol": "graph-readout-v1",
+    "by_dataset": {
+      "multitq": {
+        "rows": 805,
+        "symbolic": 742,
+        "by_op": {
+          "project": 339,
+          "rank": 235,
+          "endpoint": 168
+        },
+        "literal": 63,
+        "actions": 4758
+      },
+      "cron": {
+        "rows": 951,
+        "symbolic": 813,
+        "by_op": {
+          "project": 116,
+          "rank": 125,
+          "duration": 250,
+          "sum_duration": 71,
+          "endpoint": 207,
+          "union": 35,
+          "intersection": 9
+        },
+        "literal": 138,
+        "actions": 5368
+      }
+    },
+    "source_sha256": "a1b291f4ff8f58fc6a7e66cf5bb403af10280fcf3ef8f184be215f7530b1023e"
+  },
+  "replay_checks": {
+    "rows": 1756,
+    "supervised_actions": 10126,
+    "states": 4922,
+    "changed_states": 3239,
+    "evidence": 3448,
+    "symbolic": 1555,
+    "rows_with_changed_states": 1756,
+    "refusals": 71
+  },
+  "full_pool_limits": {
     "multitq": {
       "unique": 385292,
       "hard": 102700,

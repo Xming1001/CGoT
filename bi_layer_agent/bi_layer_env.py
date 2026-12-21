@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from html import escape
+import json
 
 from .bi_layer_graph import BiLayerEvidenceGraph
 from .prompts import ProtocolError, SYSTEM_PROMPT, feedback, has_think, parse_action
+from .readout import readout
 from .schema import NEG_INF, POS_INF
+
+REPAIR_PENALTY = 0.03
 
 
 @dataclass
@@ -16,6 +21,8 @@ class TraceStats:
     tightenings: int = 0
     corrected: bool = False
     repeats: int = 0
+    soft_errors: int = 0
+    recovered: int = 0
     requests: Counter = field(default_factory=Counter)
     context_tokens: list[int] = field(default_factory=list)
     think_flags: list[bool] = field(default_factory=list)
@@ -42,6 +49,9 @@ def render_state(graph, tokenizer=None):
     if graph.timeline_enabled:
         timeline = graph.timeline()
         lines.append(f"[Timeline Layer] {len(timeline)} spans")
+        topology = graph.describe_topology()
+        if topology:
+            lines.append(topology)
         windows = {k: graph.compute_active_window(k) for k in graph.edges}
         for cid in graph.constraints:
             lines.append(graph.describe_constraint(cid))
@@ -57,7 +67,11 @@ def render_state(graph, tokenizer=None):
 
 
 class BiLayerEnv:
-    def __init__(self, engine, *, tokenizer=None, max_turns=10, timeline=True, dynamic=True):
+    def __init__(self, engine, *, tokenizer=None, max_turns=10, timeline=True, dynamic=True,
+                 max_retries=2):
+        if type(max_retries) is not int or not 0 <= max_retries <= 2:
+            raise ValueError("Each episode permits at most two repairs")
+        self.max_retries = max_retries
         self.engine = engine
         self.tokenizer = tokenizer
         self.max_turns = max_turns
@@ -69,6 +83,8 @@ class BiLayerEnv:
         self.graph = None
         self.pending = None
         self.answer = None
+        self.readout_spec = None
+        self.last_error = None
         self.error = None
         self.turns = 0
         self.done = False
@@ -87,18 +103,19 @@ class BiLayerEnv:
             raise ProtocolError("G0 is locked in the static ablation")
         updated = graph.evolve(ops)
         result = render_state(updated, self.tokenizer)
-        self.stats.updates += 1
+        stats = replace(self.stats, updates=self.stats.updates + 1)
         for k, old in graph.edges.items():
             new = updated.edges[k]
             if old.status in ("DRAFT", "EMPTY") and new.status == "BOUND":
-                self.stats.bindings += 1
+                stats.bindings += 1
             if _triple(old) != _triple(new) or old.status != "PRUNED" and new.status == "PRUNED":
-                self.stats.corrected = True
+                stats.corrected = True
             if (new.status in ("DRAFT", "EMPTY") and
                     updated.compute_active_window(k).narrower_than(graph.compute_active_window(k))):
-                self.stats.tightenings += 1
+                stats.tightenings += 1
         if graph.constraints != updated.constraints or graph.edges.keys() != updated.edges.keys():
-            self.stats.corrected = True
+            stats.corrected = True
+        self.stats = stats
         self.graph, self.pending = updated, None
         return result
 
@@ -117,17 +134,27 @@ class BiLayerEnv:
             key = payload["edge_id"]
             if self.pending is not None and self.pending != key:
                 raise ProtocolError("Refine the same edge or evolve first")
-            lines = self.engine.retrieve(self.graph, payload, static=not self.dynamic)
+            # A failed observation (including an oversized header) must not
+            # invalidate the current handle set.
+            trial = replace(self.graph)
+            lines = self.engine.retrieve(trial, payload, static=not self.dynamic)
             mode = payload["mode"]
+            result = feedback("evidence", f'edge="{key}" mode="{mode}"', lines, self.tokenizer)
             request = (key, mode, payload.get("t_cond"))
             self.stats.repeats += int(self.stats.requests[request] > 0)
             self.stats.requests[request] += 1
-            self.pending = key
-            return feedback("evidence", f'edge="{key}" mode="{mode}"', lines, self.tokenizer)
+            self.graph, self.pending = trial, key
+            return result
         if tag == "evolve":
             return self._evolve(payload["ops"])
         if tag == "answer" and self.pending is None:
-            self.answer = payload
+            if isinstance(payload, dict):
+                values = readout(self.graph, payload)
+                # Keep commas, semicolons and multi-answer names lossless.
+                self.answer = json.dumps(values, ensure_ascii=False)
+                self.readout_spec = payload
+            else:
+                self.answer = payload
             return ""
         raise ProtocolError("Unexpected action in current state")
 
@@ -140,10 +167,24 @@ class BiLayerEnv:
         self.messages.append({"role": "assistant", "content": action})
         try:
             observation = self._transition(*parse_action(action))
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
-            self.error = f"{type(exc).__name__}: {exc}"
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+            detail = " ".join(str(exc).split())[:155]
+            self.last_error = f"{type(exc).__name__}: {detail}"
+            if self.stats.soft_errors < self.max_retries and self.turns < self.max_turns:
+                self.stats.soft_errors += 1
+                required = ("Start with init_gq." if self.graph is None else
+                            f"Refine or evolve {self.pending}." if self.pending else
+                            "Correct the action.")
+                safe = escape(detail, quote=False).encode("utf-8", "replace")[:156].decode("utf-8", "ignore")
+                observation = f"<error>{safe} {required[:64]}</error>"
+                self.messages.append({"role": "user", "content": observation})
+                return observation, -REPAIR_PENALTY, False, False, {"retry": self.stats.soft_errors}
+            self.error = self.last_error
             self.done = True
             return "", -0.2, True, False, {"error": self.error}
+        if self.last_error is not None:
+            self.stats.recovered += 1
+            self.last_error = None
         if observation:
             self.messages.append({"role": "user", "content": observation})
         terminal = self.answer is not None

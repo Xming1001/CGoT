@@ -226,8 +226,10 @@ class StrictTests(unittest.TestCase):
         for line in TRACE[:3]:
             env.step(line)
         env.step(retrieve("e1", "slice_timeline", group_id="g1"))
-        self.assertIn("group_id=g1", env.error)
-        self.assertIn("expires", env.error)
+        self.assertFalse(env.done)
+        self.assertIsNone(env.error)
+        self.assertIn("group_id=g1", env.last_error)
+        self.assertIn("expires", env.last_error)
 
     def test_header_template_does_not_add_tools(self):
         class Header(TinyTokenizer):

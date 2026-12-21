@@ -35,6 +35,9 @@ class TinyTokenizer:
     def encode(self, text, add_special_tokens=False):
         return list(text.encode())
 
+    def decode(self, ids, **kwargs):
+        return bytes(ids).decode()
+
     def apply_chat_template(self, messages, **kwargs):
         return self.encode(json.dumps(messages))
 
@@ -98,6 +101,7 @@ class InteractionTests(unittest.TestCase):
                 for key in ("hits_at_1", "exact_set_em", "f1"):
                     self.assertEqual(row[key], 1.0)
                 self.assertEqual(row["reward"]["outcome"], 1.0)
+                self.assertEqual(row["reward"]["penalty"], 0.0)
                 self.assertFalse(row["grounded_correct"])  # no bound facts in this fixture
             for seq in ([INIT], [INIT, "<answer></answer>"], [INIT, "null"], [INIT, action("answer", "0")],
                         [INIT, action("answer", "No")], [action("answer", "No Answer")]):
@@ -150,7 +154,7 @@ class InteractionTests(unittest.TestCase):
     def test_bare_action_still_obeys_atomic_protocol(self):
         actions = [INIT, retrieve("e1", "probe_pair"), retrieve("e2")]
         episode = rollout(self.engine, policy([a.removeprefix("<think></think>") for a in actions]),
-                          self.qa.question)
+                          self.qa.question, max_turns=len(actions))
         self.assertIsNotNone(episode.error)
         self.assertEqual(episode.turns, 3)
         self.assertEqual(episode.graph.step, 0)
@@ -162,13 +166,13 @@ class InteractionTests(unittest.TestCase):
                          [INIT, retrieve("e1", "probe_pair"), action("answer", "Churchill")],
                          [INIT, retrieve("e1", "probe_pair"),
                           evolve({"op": "bind_group", "edge_id": "e2", "group_id": "g1"})]):
-            ep = rollout(self.engine, policy(sequence), self.qa.question)
+            ep = rollout(self.engine, policy(sequence), self.qa.question, max_retries=0)
             self.assertTrue(ep.error)
             self.assertEqual(score(ep, self.qa.answers).total, -0.2)
 
     def test_no_guessing_without_grounding(self):
         ep = rollout(self.engine, policy([INIT, action("answer", "Churchill")]), "question")
-        self.assertEqual(score(ep, self.qa.answers).gate, 0.2)
+        self.assertEqual(score(ep, self.qa.answers).gate, 0.1)
         self.assertFalse(grounded(["No Answer"], ep.graph))
         ep = rollout(self.engine, policy(TRACE[:5] + [action("answer", "No Answer")]), "question")
         self.assertTrue(grounded(["No Answer"], ep.graph))

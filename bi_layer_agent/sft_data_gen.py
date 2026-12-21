@@ -24,7 +24,7 @@ from .reward import metrics, parse_answer, score
 from .rollout import QWEN, LocalPolicy, common_args, inputs, load_model
 
 
-# Only the HTTP round-trips need concurrency. E5 and the fast tokenizer share CPU state.
+# Only the HTTP round-trips need concurrency. E5 and the tokenizer are shared.
 _ENGINE_LOCK = threading.RLock()
 SUMMARY_MIN, SUMMARY_MAX = 30, 80
 TEACHER_INSTRUCTIONS = (
@@ -34,17 +34,19 @@ TEACHER_INSTRUCTIONS = (
     "aiming for about 50. Use natural, specific language without padding. Never include "
     "private reasoning or a step-by-step deliberation. Immediately follow the summary with "
     "exactly one protocol action. Do not emit markdown, tool calls or environment messages. "
-    "Use plain prose inside the summary, with no embedded tags. Use probe_pair only for "
-    "two named endpoints, probe_entity when one endpoint is unknown. For slice_timeline, "
+    "Use plain prose inside the summary, with no embedded tags. Use probe for one or "
+    "two known endpoints. For slice, "
     "use a returned group ID from a probe on the same edge, or an already canonical relation. "
     "Bind only the pending edge, once. If revising that edge, revise it before binding."
     " Use offset_days or offset_years only with BEFORE/AFTER when the question explicitly states "
-    "an exact positive integer offset in that unit. Bind the reference first. In BEFORE, target end is that far before "
-    "reference start. In AFTER, target start is that far after reference end. "
+    "an exact positive integer offset in that unit. Bind the reference first. Set target_endpoint "
+    "and ref_endpoint to ts or te when the question specifies which endpoints to align. "
     "Use strict JSON, with no other undeclared fields. Start with init_gq even for simple facts. "
     "For every subsequent message, emit only the next single action. Avoid commentary or interim messages. "
-    "When an entity probe has no canonical group yet, do not jump straight to slice_timeline. "
-    "For interval or ranking questions, bind every required edge before answering. "
+    "Bind every required edge before answering. Prefer a graph readout inside answer to "
+    "project complete bound values or perform temporal arithmetic, even for folded observations. "
+    "Choose its fields and format from the visible question and evidence. If the evidence "
+    "proves the requested answer does not exist, give the literal No Answer. "
     "The examples below use fictional facts. Q and Obs abbreviate incoming messages. "
     "Never emit Q or Obs. The content in each summary is public evidence only."
 )
@@ -53,32 +55,32 @@ FEW_SHOT = """
 Q: Who led Bayport immediately after Nira?
 <think>The question names Nira and Bayport and asks for the successor. The graph contains the known leadership interval and a second leadership edge for the requested person after that interval.</think><init_gq>{"edges":[{"id":"e1","s":"Nira","r":"led","o":"Bayport"},{"id":"e2","s":"?who","r":"led","o":"Bayport"}],"constraints":[{"id":"c1","type":"IMMEDIATELY_AFTER","target":"e2","ref":"e1"}],"target":"?who"}</init_gq>
 Obs: e1 and e2 DRAFT.
-<think>The anchor is the term of Nira in Bayport. Both endpoint names are given in the question, so a pair probe can supply the dates and the recorded relation.</think><retrieve>{"edge_id":"e1","mode":"probe_pair"}</retrieve>
+<think>The anchor is the term of Nira in Bayport. Both endpoint names are given in the question, so the probe can supply the dates and the recorded relation.</think><retrieve>{"edge_id":"e1","mode":"probe"}</retrieve>
 Obs: g1 Bayport mayor Nira [2001-01-01..2004-12-31].
 <think>The group shows Bayport as the subject and Nira as the mayor. The group supplies the anchor interval, and the unresolved successor edge can now use this same direction and relation.</think><evolve>{"ops":[{"op":"bind_group","edge_id":"e1","group_id":"g1"},{"op":"revise_edge","edge_id":"e2","s":"Bayport","r":"mayor","o":"?who"}]}</evolve>
 Obs: e1 BOUND through 2004-12-31. e2 DRAFT.
-<think>The leadership interval for Nira ends in December 2004. Bayport is known on the successor edge, and the missing mayor is the unknown endpoint of this entity probe.</think><retrieve>{"edge_id":"e2","mode":"probe_entity"}</retrieve>
+<think>The leadership interval for Nira ends in December 2004. Bayport is known on the successor edge, and the missing mayor is the unknown endpoint of this next probe.</think><retrieve>{"edge_id":"e2","mode":"probe"}</retrieve>
 Obs: g1 Bayport mayor Vela [2005-01-01..2008-12-31], first eligible term.
 <think>The returned group contains Vela as the mayor of Bayport with the first eligible term after the anchor. Binding this group records the successor and the dates on the second edge.</think><evolve>{"ops":[{"op":"bind_group","edge_id":"e2","group_id":"g1"}]}</evolve>
 Obs: both BOUND. Vela follows Nira.
-<think>The timeline shows the end of the term of Nira followed by the term of Vela. The requested entity is the name on the second bound leadership edge for Bayport.</think><answer>Vela</answer>
+<think>The timeline shows the end of the term of Nira followed by the term of Vela. The requested entity is the name on the second bound leadership edge for Bayport.</think><answer>{"op":"project","edge_id":"e2","field":"o"}</answer>
 
 Q: What is Elm's one-based ascending end-time rank among Elm at Fox, Iris at Kite and Moss at Reed?
 <think>Three employment intervals are named. Each pair has a separate edge, and the requested result is the position of Elm in ascending order of the three recorded end dates.</think><init_gq>{"edges":[{"id":"e1","s":"Elm","r":"worked at","o":"Fox"},{"id":"e2","s":"Iris","r":"worked at","o":"Kite"},{"id":"e3","s":"Moss","r":"worked at","o":"Reed"}],"target":"rank of e1 by te ascending"}</init_gq>
 Obs: three DRAFT edges.
-<think>The first pair is Elm and Fox. The query asks about employment end dates, so the pair probe requests the interval for that named employment relationship on the first edge.</think><retrieve>{"edge_id":"e1","mode":"probe_pair"}</retrieve>
+<think>The first pair is Elm and Fox. The query asks about employment end dates, so this probe requests the interval for that named employment relationship on the first edge.</think><retrieve>{"edge_id":"e1","mode":"probe"}</retrieve>
 Obs: g1 Elm employer Fox [2008..2014].
 <think>Group g1 records Elm at Fox through 2014. This is the named target relationship, and binding the returned group makes its full interval available to the timeline for ranking.</think><evolve>{"ops":[{"op":"bind_group","edge_id":"e1","group_id":"g1"}]}</evolve>
 Obs: e1 BOUND, e2 and e3 DRAFT.
-<think>The target employment ends in 2014. The next comparison pair is Iris and Kite, both named in the question, and the second edge needs its own employment interval.</think><retrieve>{"edge_id":"e2","mode":"probe_pair"}</retrieve>
+<think>The target employment ends in 2014. The next comparison pair is Iris and Kite, both named in the question, and the second edge needs its own employment interval.</think><retrieve>{"edge_id":"e2","mode":"probe"}</retrieve>
 Obs: g1 Iris employer Kite [2004..2010].
 <think>The second probe returned employment at Kite through 2010. The group handle belongs to the pending second edge, and binding it adds the comparison interval for Iris to the timeline.</think><evolve>{"ops":[{"op":"bind_group","edge_id":"e2","group_id":"g1"}]}</evolve>
 Obs: e1 and e2 BOUND, e3 DRAFT.
-<think>The two bound employment records end in 2014 and 2010. The remaining comparison is the employment of Moss at Reed, and this probe targets that last named pair.</think><retrieve>{"edge_id":"e3","mode":"probe_pair"}</retrieve>
+<think>The two bound employment records end in 2014 and 2010. The remaining comparison is the employment of Moss at Reed, and this probe targets that last named pair.</think><retrieve>{"edge_id":"e3","mode":"probe"}</retrieve>
 Obs: g1 Moss employer Reed [2012..2016].
 <think>The third employment record belongs to Moss at Reed and ends in 2016. Binding this last group provides the complete set of three intervals requested for the comparison.</think><evolve>{"ops":[{"op":"bind_group","edge_id":"e3","group_id":"g1"}]}</evolve>
 Obs: e1, e2, e3 BOUND. End years 2014, 2010, 2016.
-<think>The three bound end years in ascending order are 2010 for Iris, 2014 for Elm and 2016 for Moss. The question requests the one-based numeric position of Elm.</think><answer>2</answer>
+<think>Each of the three employment edges has a bound interval. Elm is the subject of the first edge, and the question asks for its position by ascending end date.</think><answer>{"op":"rank","edges":["e1","e2","e3"],"by":"te","target":"e1"}</answer>
 """
 TEACHER_INSTRUCTIONS += "\n" + FEW_SHOT.strip()
 
@@ -365,7 +367,7 @@ def _turn_issue(env, trial, text, tokenizer):
 
 def _replay(env, qa, steps):
     """Recreate every observation, termination flag and final state without teacher calls."""
-    fresh = BiLayerEnv(env.engine, tokenizer=env.tokenizer, max_turns=env.max_turns)
+    fresh = BiLayerEnv(env.engine, tokenizer=env.tokenizer, max_turns=env.max_turns, max_retries=0)
     fresh.reset(qa.question, qa.hint)
     actions = [msg["content"] for msg in env.messages if msg["role"] == "assistant"]
     if len(steps) != len(actions):
@@ -375,12 +377,13 @@ def _replay(env, qa, steps):
             return False
     return (fresh.messages == env.messages and fresh.graph == env.graph and fresh.stats == env.stats
             and fresh.pending == env.pending and fresh.turns == env.turns and fresh.answer == env.answer
+            and fresh.readout_spec == env.readout_spec
             and fresh.done == env.done and fresh.error == env.error and score(fresh, qa.answers, kind=qa.kind, level=qa.level) == score(env, qa.answers, kind=qa.kind, level=qa.level))
 
 
 def _sample_episode(engine, policy, qa, max_turns, turn_retries):
     """Commit a turn only after its isolated transition succeeds."""
-    env = BiLayerEnv(engine, tokenizer=policy.tokenizer, max_turns=max_turns)
+    env = BiLayerEnv(engine, tokenizer=policy.tokenizer, max_turns=max_turns, max_retries=0)
     env.reset(qa.question, qa.hint)
     repairs, steps = [], []
     while not env.done:
@@ -587,68 +590,26 @@ def aligned_inputs(args):
 
 
 def cron_format_note(qa):
-    """Format only. This never uses the target answer, physical ID, or event labels."""
-    base = ("Use a single evidenced occurrence for each named event unless the question asks for all. "
-            "Never bridge repeated appointments by joining their endpoints. ")
-    if qa.hint == "start date and end date":
-        return base + "Exact answer template: YYYY-MM-DD and YYYY-MM-DD. Keep the literal word and, even for equal dates."
-    if qa.hint == "end date - start date":
-        return base + ("Return the two ISO dates in reverse order, literally END_DATE - START_DATE with spaces. "
-                       "Do not evaluate the subtraction or return a count of days or years.")
-    if qa.kind in ("sum", "average"):
-        return base + ("Use the actual elapsed days (end minus start) of each named event. "
-                       "For totals sum these durations. For averages divide by the number of named events first. "
-                       "Use 365 days per year and 30 per month. Keep all six plural unit labels, even for 1.")
-    if qa.kind in ("rank_start_time", "rank_end_time", "duration_compare") and qa.level == "complex":
-        return base + ("Bind all three events. Return only the one-based numeric position of the requested "
-                       "event, sorting by the requested property. No ordinal suffix or entity name.")
-    if qa.kind in ("union", "intersection"):
-        return base + ("For each named event probe its two endpoints independently with probe_pair, "
-                       "then bind its exact group before the next probe. Include every named event. "
-                       "Keep edges unfiltered while gathering evidence. Do not use an OVERLAP "
-                       "constraint to filter out the very intervals to be compared. Use one "
-                       "init_gq, one retrieve and evolve per event, then answer. For 'at the same "
-                       "time', use the latest start and earliest end. For 'or', merge the intervals "
-                       "in chronological order, checking every gap. Return (YYYY-MM-DD, YYYY-MM-DD) "
-                       "for the resulting single interval. If the intersection is empty or the "
-                       "union is disconnected, return No Answer. The public final summary should "
-                       "cite the observed boundaries that justify the answer.")
-    if qa.kind == "duration":
-        return base + ("For interval results return exactly (YYYY-MM-DD, YYYY-MM-DD). "
-                       "A connected union covers the outer endpoints. An intersection uses the latest "
-                       "start and earliest end. Distinguish the two operations.")
-    return base
+    """Only the visible answer format can affect this note."""
+    formats = {
+        "start date and end date": "range",
+        "end date - start date": "difference",
+        "(start date, end date)": "pair",
+        "N years, N months, N days, N hours, N minutes, N seconds": "ymd",
+    }
+    fmt = formats.get(qa.hint)
+    return (f'The requested surface form corresponds to readout format "{fmt}". ' if fmt else "") + (
+        "Use a single evidenced occurrence for each named event unless the question asks for all. "
+        "Never bridge a gap between occurrences. Bind the original intervals before comparing them. "
+        "Check the topology for an empty intersection, a single shared endpoint or a disconnected union.")
 
 
 def delta_note(qa):
     """One independent repair pass. Only visible format conventions may be appended."""
-    note = ("A group_id is valid for the current probe only. After evolve, slice a canonical "
-            "edge without group_id or probe it again. For one missing endpoint use probe_entity. "
-            "Keep each occurrence separate, even when appointments touch at a boundary. "
-            "If a concrete day count precedes before or after, the constraint can carry "
-            "offset_days as an integer. The answer must match the requested punctuation exactly. ")
-    if qa.hint == "canonical name":
-        note += ("For a singular entity question return one canonical endpoint of the requested "
-                 "relation. 'Which organisation' is a placeholder for that endpoint, not a new "
-                 "organisation edge. If a clause contains two named endpoints with an unclear "
-                 "relation, probe the pair and check the direction against evidence. Two temporal "
-                 "clauses modifying the same event take the same target edge and separate refs. "
-                 "In an inline relation dictionary X is the target and Y is the reference. For "
-                 "N days before or after, set offset_days=N on the corresponding constraint. "
-                 "Bind each anchor first. Plan one probe and one evolve per edge, leaving a turn "
-                 "for the answer. Verify the chosen name against a bound occurrence. ")
-    elif qa.kind == "duration_compare" and qa.level == "complex":
-        note += ("This corpus requests the first listed event's numeric duration rank in ascending "
-                 "order. Rank is 1 plus the count of strictly shorter events. Ties share rank. ")
-    elif qa.kind in ("rank_start_time", "rank_end_time"):
-        note += ("For the first listed event, count the events with a strictly earlier requested "
-                 "endpoint and add one. Tied endpoints have equal ranks. ")
-    elif qa.kind in ("average", "sum"):
-        note += ("Use one timeline duration per named triple. For averages drop the fractional "
-                 "part of the average day count before converting units. ")
-    elif qa.kind == "duration_compare":
-        note += "Compare the first named duration against the second. Answer shorter, longer or equals. "
-    return note + cron_format_note(qa)
+    return ("A group_id is valid for the current probe only. After evolve, slice a canonical "
+            "edge without group_id or probe it again. Check the direction of each selected edge. "
+            "Choose the readout target and ordering from the question. Ties share a rank. "
+            "Leave one turn for the final answer. " + cron_format_note(qa))
 
 
 def resume_state(output, questions, easy, hard, *, resume_draws=None):

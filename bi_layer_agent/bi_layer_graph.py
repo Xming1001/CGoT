@@ -16,7 +16,10 @@ def _spans(edge: QueryEdge):
 
 
 def _interval(lo, hi):
-    return TimeSpan(lo, hi, format_day(lo), format_day(hi))
+    # These are computed window limits, never evidence. An omitted limit is a
+    # wildcard, not a claim about the source graph's spelling of open time.
+    return TimeSpan(lo, hi, "*" if lo == NEG_INF else format_day(lo),
+                    "*" if hi == POS_INF else format_day(hi))
 
 
 def _union(spans):
@@ -35,13 +38,40 @@ class Overlap:
     spans: list[TimeSpan] = field(default_factory=list)
     disjoint_days: int | None = None
 
+    @property
+    def relation(self):
+        if self.disjoint_days is not None:
+            return "DISJOINT" if self.disjoint_days else "EMPTY"
+        if not self.spans:
+            return "PENDING"
+        positive = any(s.ts < s.te for s in self.spans)
+        point = any(s.ts == s.te for s in self.spans)
+        if positive and point:
+            return "OVERLAP+MEETS"
+        return "OVERLAP" if positive else "MEETS"
+
     def describe(self):
         if self.disjoint_days is not None:
-            return f"EMPTY (disjoint by {self.disjoint_days}d)"
+            return f"EMPTY (DISJOINT gap={self.disjoint_days}d)" if self.disjoint_days else "EMPTY"
         if not self.spans:
             return "pending"
-        return " | ".join(f"{s} (open)" if s.ts == NEG_INF or s.te == POS_INF
-                          else f"{s} (dur: {s.dur_days}d)" for s in self.spans)
+        def describe_span(s):
+            if s.ts == s.te:
+                return f"MEETS {s} (0d)"
+            duration = "open" if s.ts == NEG_INF or s.te == POS_INF else f"{s.dur_days}d"
+            return f"OVERLAP {s} ({duration})"
+        return " | ".join(map(describe_span, self.spans))
+
+
+@dataclass
+class Topology:
+    """Common intersection and connected union are independent projections."""
+    common: Overlap
+    components: list[TimeSpan]
+
+    @property
+    def gaps(self):
+        return [b.ts - a.te for a, b in zip(self.components, self.components[1:])]
 
 
 def _intersection(rows):
@@ -50,6 +80,8 @@ def _intersection(rows):
         return Overlap()
     if not all(rows):
         return Overlap([], 0)
+    if len(rows) == 1:
+        return Overlap(list(rows[0]))
     streams = [iter(row) for row in rows]
     current = [next(it) for it in streams]
     results, separation = [], None
@@ -77,32 +109,46 @@ class ActiveWindow:
     regions: list[TimeSpan] = field(default_factory=lambda: [_interval(NEG_INF, POS_INF)])
     anchors: list[tuple[str, str, int]] = field(default_factory=list)
     exact: dict[str, set[int]] = field(default_factory=dict)
+    exact_pairs: set[tuple[int, int]] | None = None
 
     def require_offset(self, constraint, spans):
-        """A fixed gap constrains a fact's endpoint, not mere overlap with a date."""
-        before = constraint.ctype == "BEFORE"
-        endpoint = "te" if before else "ts"
-        sign = -1 if before else 1
-        dates = set()
+        self.require_offsets([constraint], spans)
+
+    def require_offsets(self, constraints, spans):
+        """Every alignment to the same reference must use the same occurrence."""
+        allowed = {c.offset_endpoints[0]: set() for c in constraints}
+        pairs = set()
         for span in spans:
-            anchor = span.ts if before else span.te
-            if anchor in (NEG_INF, POS_INF):
-                continue
-            if constraint.offset_days is not None:
-                day = anchor + sign * constraint.offset_days
+            assignment = {}
+            for constraint in constraints:
+                endpoint, ref_endpoint = constraint.offset_endpoints
+                anchor = getattr(span, ref_endpoint)
+                if anchor in (NEG_INF, POS_INF):
+                    break
+                sign = -1 if constraint.ctype == "BEFORE" else 1
+                if constraint.offset_days is not None:
+                    day = anchor + sign * constraint.offset_days
+                else:
+                    day = shift_years(anchor, sign * constraint.offset_years)
+                if not NEG_INF < day < POS_INF or assignment.setdefault(endpoint, day) != day:
+                    break
             else:
-                day = shift_years(anchor, sign * constraint.offset_years)
-            if NEG_INF < day < POS_INF:
-                dates.add(day)
-        # Occurrences of one anchor are alternatives. Independent constraints
-        # on the same endpoint must hold simultaneously.
-        if endpoint in self.exact:
-            dates.intersection_update(self.exact[endpoint])
-        self.exact[endpoint] = dates
-        if before:
-            self.max_end = min(self.max_end, max(dates, default=NEG_INF))
-        else:
-            self.min_start = max(self.min_start, min(dates, default=POS_INF))
+                if len(assignment) == 2:
+                    if assignment["ts"] > assignment["te"]:
+                        continue
+                    pairs.add((assignment["ts"], assignment["te"]))
+                for endpoint, day in assignment.items():
+                    allowed[endpoint].add(day)
+        if len(allowed) == 2:
+            self.exact_pairs = pairs if self.exact_pairs is None else self.exact_pairs & pairs
+        for endpoint, dates in allowed.items():
+            if endpoint in self.exact:
+                dates.intersection_update(self.exact[endpoint])
+            self.exact[endpoint] = dates
+            if endpoint == "te":
+                self.max_end = min(self.max_end, max(dates, default=NEG_INF))
+            else:
+                self.min_start = max(self.min_start, min(dates, default=POS_INF))
 
     @property
     def bounds(self):
@@ -112,6 +158,7 @@ class ActiveWindow:
 
     def allows(self, span: TimeSpan) -> bool:
         return (span.ts >= self.min_start and span.te <= self.max_end and
+                (self.exact_pairs is None or (span.ts, span.te) in self.exact_pairs) and
                 all(getattr(span, key) in days for key, days in self.exact.items()) and
                 any(s.ts <= span.te and s.te >= span.ts for s in self.regions))
 
@@ -125,6 +172,10 @@ class ActiveWindow:
     def describe(self):
         if not self.regions:
             return "EMPTY"
+        if self.exact_pairs is not None:
+            pairs = sorted(self.exact_pairs)
+            text = " | ".join(str(_interval(a, b)) for a, b in pairs[:4])
+            return "paired = " + text + (f" | … ({len(pairs)} intervals)" if len(pairs) > 4 else "")
         parts = []
         for key, days in sorted(self.exact.items()):
             values = sorted(days)
@@ -145,17 +196,21 @@ class ActiveWindow:
             return False
         if any(k not in self.exact or not self.exact[k] <= days for k, days in old.exact.items()):
             return False
+        if old.exact_pairs is not None and (self.exact_pairs is None or not self.exact_pairs <= old.exact_pairs):
+            return False
         if not all(any(o.ts <= r.ts and o.te >= r.te for o in old.regions)
                    for r in self.regions):
             return False
-        return (self.exact != old.exact or (self.min_start, self.max_end) != (old.min_start, old.max_end)
+        return (self.exact != old.exact or self.exact_pairs != old.exact_pairs
+                or (self.min_start, self.max_end) != (old.min_start, old.max_end)
                 or [(r.ts, r.te) for r in self.regions] != [(r.ts, r.te) for r in old.regions])
 
 
 def _constraint(spec, old=None):
     names = dict(type="ctype", target="target_edge", ref="ref_edge", group="group_edges",
                  mode="mode", t_min="t_min", t_max="t_max",
-                 offset_days="offset_days", offset_years="offset_years")
+                 offset_days="offset_days", offset_years="offset_years",
+                 target_endpoint="target_endpoint", ref_endpoint="ref_endpoint")
     fields = {attr: spec[key] for key, attr in names.items() if key in spec}
     if old is None:
         return TimelineConstraint(spec["id"], **fields)
@@ -228,11 +283,43 @@ class BiLayerEvidenceGraph:
         return _intersection([_union(_spans(self.edges[k])) for k in group_edges
                               if self.edges[k].status == "BOUND"])
 
+    def compute_topology(self, group_edges=None):
+        """Project all bound occurrences. An explicit selection must be fully bound."""
+        if not self.timeline_enabled:
+            raise ValueError("Timeline disabled")
+        keys = ([k for k, e in self.edges.items() if e.status == "BOUND"]
+                if group_edges is None else list(group_edges))
+        if len(set(keys)) != len(keys) or any(
+                k not in self.edges or self.edges[k].status != "BOUND" for k in keys):
+            raise ValueError("Topology requires distinct bound edges")
+        rows = [_union(_spans(self.edges[k])) for k in keys]
+        components = rows[0] if len(rows) == 1 else _union(s for row in rows for s in row)
+        return Topology(_intersection(rows), components)
+
+    def describe_topology(self):
+        keys = [k for k, e in self.edges.items() if e.status == "BOUND"]
+        if not self.timeline_enabled or not keys:
+            return ""
+        topology = self.compute_topology(keys)
+        parts = [f"Topology({','.join(keys)})"]
+        if len(keys) > 1:
+            parts.append(f"common={topology.common.relation}")
+            if topology.common.disjoint_days:
+                parts.append(f"gap={topology.common.disjoint_days}d")
+        count = len(topology.components)
+        parts.append(f"union={'CONNECTED' if count == 1 else 'DISCONNECTED'} components={count}")
+        if count > 1:
+            gaps = topology.gaps
+            labels = ",".join(f"{days}d" for days in gaps[:3])
+            parts.append("gaps=" + labels + (",…" if len(gaps) > 3 else ""))
+        return " ".join(parts)
+
     def compute_active_window(self, edge_id):
         win = ActiveWindow()
         if not self.timeline_enabled:
             return win
         filters = []
+        offsets = defaultdict(list)
         for c in self.constraints.values():
             if c.ctype == "OVERLAP":
                 if edge_id in c.group_edges:
@@ -244,15 +331,16 @@ class BiLayerEvidenceGraph:
             if c.target_edge != edge_id:
                 continue
             if c.ctype == "EXPLICIT_WINDOW":
-                filters.append([parse_span(c.t_min or "-inf", c.t_max or "+inf")])
+                limits = parse_span(c.t_min or "-inf", c.t_max or "+inf")
+                filters.append([TimeSpan(limits.ts, limits.te, c.t_min or "*", c.t_max or "*")])
                 continue
             ref = self.edges[c.ref_edge]
             if ref.status != "BOUND":
                 continue
-            spans = list(_spans(ref))
             if c.offset_days is not None or c.offset_years is not None:
-                win.require_offset(c, spans)
+                offsets[c.ref_edge].append(c)
                 continue
+            spans = list(_spans(ref))
             strict = c.mode == "strict"
             immediate = c.ctype.startswith("IMMEDIATELY_")
             if c.ctype.endswith("BEFORE"):
@@ -271,6 +359,8 @@ class BiLayerEvidenceGraph:
                     win.min_start = max(win.min_start, anchor + int(strict))
                 else:
                     filters.append([_interval(min(s.ts for s in spans), POS_INF)])
+        for ref_key, constraints in offsets.items():
+            win.require_offsets(constraints, _spans(self.edges[ref_key]))
         for key, days in win.exact.items():
             win.exact[key] = {day for day in days if win.min_start <= day <= win.max_end}
         if win.min_start > win.max_end or any(not days for days in win.exact.values()):
@@ -278,11 +368,19 @@ class BiLayerEvidenceGraph:
         else:
             filters.append([_interval(win.min_start, win.max_end)])
             win.regions = _intersection(filters).spans
+            if win.exact_pairs is not None:
+                win.exact_pairs = {(a, b) for a, b in win.exact_pairs
+                                   if a in win.exact["ts"] and b in win.exact["te"]
+                                   and any(r.ts <= b and r.te >= a for r in win.regions)}
+                if not win.exact_pairs:
+                    win.regions = []
         return win
 
     def describe_constraint(self, cid):
         c = self.constraints[cid]
         if c.ctype == "OVERLAP":
+            if not all(self.edges[k].status == "BOUND" for k in c.group_edges):
+                return f"{cid} OVERLAP({','.join(c.group_edges)}) pending"
             overlap = self.compute_group_overlap(c.group_edges)
             return f"{cid} OVERLAP({','.join(c.group_edges)}) = {overlap.describe()}"
         key = c.target_edge
@@ -292,6 +390,9 @@ class BiLayerEvidenceGraph:
             parts += f" offset={c.offset_days}d"
         if c.offset_years is not None:
             parts += f" offset={c.offset_years}y"
+        if c.offset_days is not None or c.offset_years is not None:
+            target, anchor = c.offset_endpoints
+            parts += f" ({key}.{target} vs {c.ref_edge}.{anchor})"
         if ref and self.edges[c.ref_edge].status != "BOUND":
             return parts + " pending"
         win = replace(self, constraints={cid: c}).compute_active_window(key)
@@ -334,7 +435,9 @@ class BiLayerEvidenceGraph:
                 subj = variable
             else:
                 obj = variable
-        return replace(edge, subj=subj, obj=obj, rel=first.rel, status="BOUND",
+        # Keep the variable addressable while displaying the canonical predicate.
+        relation_var = edge.rel if edge.rel.startswith("?") else edge.relation_variable
+        return replace(edge, subj=subj, obj=obj, rel=first.rel, status="BOUND", relation_variable=relation_var,
                        bindings=bindings, notes=f"{sum(map(len, triples.values()))} facts")
 
     def evolve(self, ops):
@@ -369,7 +472,8 @@ class BiLayerEvidenceGraph:
                 if key == pending and bound:
                     raise ValueError("A revision must precede binding")
                 new = replace(edge, subj=op.get("s", edge.subj), rel=op.get("r", edge.rel),
-                              obj=op.get("o", edge.obj))
+                              obj=op.get("o", edge.obj),
+                              relation_variable=None if "r" in op else edge.relation_variable)
                 if (new.subj, new.rel, new.obj) != (edge.subj, edge.rel, edge.obj):
                     graph.edges[key] = replace(new, status="DRAFT", bindings=[], notes="revised")
             elif kind == "prune_entities":

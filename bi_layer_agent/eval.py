@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import unicodedata
+import warnings
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from itertools import islice
@@ -13,9 +14,10 @@ from pathlib import Path
 from statistics import mean
 
 from .datasets import RUNS, official_test_ids, paths, rows
-from .reward import metrics, parse_answer, score
+from .reward import is_refusal, metrics, parse_answer, score
 from .prompts import STUDENT_PROMPTS
-from .rollout import LocalPolicy, common_args, inputs, load_model, rollout, prompt_variant
+from .rollout import LocalPolicy, common_args, inputs, load_model, rollout, rollout_batch, prompt_variant
+from .vllm_policy import VllmEvalPolicy, select_backend, vllm_api
 from .zero_leakage_audit import STAGE, verify_lock
 
 ABLATIONS = ("full", "sft-only", "no-timeline", "no-evolution", "no-reverse")
@@ -111,19 +113,47 @@ def evaluate_one(engine, policy, qa, *, ablation="full", max_turns=10, variant="
     episode = rollout(engine, policy, qa.question, hint=qa.hint, max_turns=max_turns,
                       timeline=ablation != "no-timeline", dynamic=ablation != "no-evolution",
                       system_prompt=STUDENT_PROMPTS[variant])
+    return _evaluate_episode(qa, episode)
+
+
+def _evaluate_episode(qa, episode):
     predictions = [] if episode.error else parse_answer(episode.answer, episode.graph)
-    reward = score(episode, qa.answers, kind=qa.kind, level=qa.level)
+    reward = score(episode, qa.answers, kind=qa.kind, level=qa.level, required_events=qa.required_events)
     return {
         "id": qa.qid, "difficulty": qa.difficulty, "level": qa.level, "kind": qa.kind,
         "null_answer": qa.null_answer, "predictions": predictions, **metrics(predictions, qa.answers),
+        "refused": is_refusal(predictions), "refusal_expected": is_refusal(qa.answers),
         "reward": asdict(reward), "initialized": episode.graph is not None,
         "retrieved": bool(episode.stats.requests), "think_flags": episode.stats.think_flags,
         "bound": bool(episode.stats.bindings), "answered": episode.answer is not None,
         "grounded_correct": reward.gate == 1.0 and reward.outcome == 1.0,
         "updates": episode.stats.updates, "self_correction": episode.stats.corrected,
+        "readout": episode.readout_spec, "soft_errors": episode.stats.soft_errors,
+        "recovered": episode.stats.recovered,
         "context_tokens": sum(episode.stats.context_tokens), "turns": episode.turns,
         "error": episode.error, "truncated": not episode.error and episode.answer is None,
     }, episode
+
+
+def evaluate_batches(engine, policy, questions, *, batch_size, ablation="full", max_turns=10,
+                     variant="standard"):
+    """Stream ordered predictions. Only the question and its public format hint enter the policy."""
+    if batch_size < 1:
+        raise ValueError("Evaluation batch size must be positive")
+    if not callable(getattr(policy, "generate_batch", None)):
+        # Preserve the serial order for text-only clients with a stateful callback.
+        for qa in questions:
+            yield evaluate_one(engine, policy, qa, ablation=ablation, max_turns=max_turns, variant=variant)
+        return
+    questions = iter(questions)
+    while batch := list(islice(questions, batch_size)):
+        episodes = rollout_batch(engine, policy, [qa.question for qa in batch],
+                                 hints=[qa.hint for qa in batch], max_turns=max_turns,
+                                 timeline=ablation != "no-timeline", dynamic=ablation != "no-evolution",
+                                 system_prompt=STUDENT_PROMPTS[variant])
+        for qa, episode in zip(batch, episodes, strict=True):
+            yield _evaluate_episode(qa, episode)
+        del episodes
 
 
 def summarize(records):
@@ -136,6 +166,8 @@ def summarize(records):
             groups["null_answer"].append(row)
     report = {}
     for name, group in groups.items():
+        answerable = [r for r in group if not r.get("refusal_expected", r.get("null_answer", False))]
+        false_refusals = sum(bool(r.get("refused")) for r in answerable)
         report[name] = {
             "n": len(group), **{key: mean(r[key] for r in group)
                                 for key in ("hits_at_1", "exact_set_em", "f1")},
@@ -146,6 +178,12 @@ def summarize(records):
             "mean_context_tokens_per_turn": sum(r["context_tokens"] for r in group)
                                             / sum(r["turns"] for r in group),
             "protocol_errors": sum(bool(r["error"]) for r in group),
+            "soft_errors": sum(r.get("soft_errors", 0) for r in group),
+            "recovered_episodes": sum(bool(r.get("recovered")) for r in group),
+            "symbolic_answers": sum(bool(r.get("readout")) for r in group),
+            "refusals": sum(bool(r.get("refused")) for r in group),
+            "answerable_questions": len(answerable), "false_refusals": false_refusals,
+            "false_refusal_rate": false_refusals / len(answerable) if answerable else None,
             "truncated": sum(r["truncated"] for r in group),
         }
     return report
@@ -177,6 +215,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     common_args(parser)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--eval-backend", choices=("auto", "hf", "vllm"), default="auto")
+    parser.add_argument("--eval-batch-size", type=int, default=128,
+                        help="Questions advancing together in the interactive environment")
+    parser.add_argument("--eval-hf-batch-size", type=int, default=8,
+                        help="Maximum simultaneous generations per HF forward pass")
+    parser.add_argument("--vllm-memory-fraction", type=float, default=0.8)
+    parser.add_argument("--vllm-max-model-len", type=int, default=16384)
     parser.add_argument("--domain", choices=("in", "ood"), default="in",
                         help="Label the evaluation domain relative to the trained checkpoint")
     parser.add_argument("--paraphrase", action="store_true")
@@ -191,6 +236,11 @@ def main():
     views.add_argument("--build-test-manifest", action="store_true",
                        help="Freeze the original Temp-R1 overlap IDs in --output without inference")
     args = parser.parse_args()
+    if min(args.eval_batch_size, args.eval_hf_batch_size, args.vllm_max_model_len,
+           args.max_turns, args.max_tokens) < 1:
+        parser.error("Evaluation batch sizes, context length and generation limits must be positive")
+    if not 0 < args.vllm_memory_fraction < 1:
+        parser.error("Choose a vLLM memory fraction strictly between 0 and 1")
     if args.dual_test or args.build_test_manifest:
         if (args.dataset not in TEST_SIZES or args.split != "test" or args.limit is not None
                 or args.qa or args.paraphrase):
@@ -219,15 +269,40 @@ def main():
     adapter = {"sft-only": args.sft_adapter, "no-reverse": args.uniform_adapter}.get(
         args.ablation, args.adapter)
     variant = prompt_variant(args.model, args.prompt_variant, adapter)
+    backend = select_backend(args.eval_backend, args.device, adapter is None, evaluation=True)
+    if backend == "vllm":
+        import torch
+        if args.eval_backend == "auto" and not torch.cuda.is_available():
+            backend = "hf"
+        else:
+            # An import failure can fall back before either engine allocates weights.
+            # Once initialization starts, surface CUDA or checkpoint errors directly.
+            try:
+                vllm_api()
+            except (ImportError, OSError, RuntimeError) as exc:
+                if args.eval_backend == "vllm":
+                    raise
+                warnings.warn(f"vLLM API unavailable, using batched HF evaluation: {exc}")
+                backend = "hf"
+    if args.retriever_device == "auto" and args.device != "balanced":
+        args.retriever_device = args.device
     engine, questions = inputs(args, paraphrase=args.paraphrase)
-    model, tokenizer = load_model(args.model, args.device, adapter, precision=args.precision)
-    policy = LocalPolicy(model, tokenizer, max_tokens=args.max_tokens, temperature=args.temperature)
+    if backend == "vllm":
+        policy = VllmEvalPolicy(args.model, precision=args.precision, temperature=args.temperature,
+                                max_tokens=args.max_tokens, memory_fraction=args.vllm_memory_fraction,
+                                max_model_len=args.vllm_max_model_len, max_sequences=args.eval_batch_size)
+        dtype = policy.dtype
+    else:
+        model, tokenizer = load_model(args.model, args.device, adapter, precision=args.precision)
+        policy = LocalPolicy(model, tokenizer, max_tokens=args.max_tokens, temperature=args.temperature,
+                             batch_size=args.eval_hf_batch_size)
+        dtype = model.dtype
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
     with (args.output / "predictions.jsonl").open("w", encoding="utf-8") as stream:
-        for qa in islice(questions, args.limit):
-            row, episode = evaluate_one(engine, policy, qa, ablation=args.ablation,
-                                        max_turns=args.max_turns, variant=variant)
+        for row, episode in evaluate_batches(engine, policy, islice(questions, args.limit),
+                                             batch_size=args.eval_batch_size, ablation=args.ablation,
+                                             max_turns=args.max_turns, variant=variant):
             if manifest:
                 row["historical_overlap"] = row["id"] in manifest["excluded_ids"]
             results.append(row)
@@ -238,7 +313,11 @@ def main():
     encoder = engine.grounder.entities.encoder
     report = {"dataset": args.dataset, "split": args.split, "domain": args.domain,
               "ablation": args.ablation, "model": args.model, "adapter": adapter,
-              "precision": str(model.dtype), "prompt_variant": variant,
+              "precision": str(dtype), "prompt_variant": variant,
+              "eval_backend": backend, "eval_batch_size": args.eval_batch_size,
+              "eval_hf_batch_size": args.eval_hf_batch_size if backend == "hf" else None,
+              "vllm_max_model_len": policy.limit if backend == "vllm" else None,
+              "vllm_memory_fraction": args.vllm_memory_fraction if backend == "vllm" else None,
               "max_turns": args.max_turns, "max_tokens": args.max_tokens,
               "temperature": args.temperature, "query_device": str(encoder.device) if encoder else None,
               "grounding": "lexical" if args.lexical_only else args.e5}

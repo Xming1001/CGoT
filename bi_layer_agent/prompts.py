@@ -1,4 +1,4 @@
-"""The prompt is loaded verbatim from §3, shared by inference, SFT and RL."""
+"""Versioned training prompts and the common online action grammar."""
 from __future__ import annotations
 
 import json
@@ -6,13 +6,13 @@ import re
 from pathlib import Path
 
 _SOURCE = Path(__file__).resolve().with_name("PROMPT_BILAYER_AGENT.md")
-SYSTEM_PROMPT = _SOURCE.read_text(encoding="utf-8").split("## 3. ", 1)[1].split(
+_ORIGINAL = _SOURCE.read_text(encoding="utf-8").split("## 3. ", 1)[1].split(
     "```text\n", 1)[1].split("\n```", 1)[0]
 
 _ACTION = re.compile(r"\s*(?:<think>(.*?)</think>\s*)?<(init_gq|retrieve|evolve|answer)>"
                      r"(.*?)</\2>\s*", re.DOTALL)
-_RESERVED = re.compile(r"</?(?:evidence|gq_state|think|init_gq|retrieve|evolve|answer)\b", re.I)
-COMPACT_PROMPT = """You answer temporal knowledge graph questions by building and revising an evidence graph. Use the question and returned evidence only. Each turn contains a short public <think> summary of the evidence or action purpose followed by exactly one action below. Use strict JSON inside the first three tags. Never emit environment messages, Markdown or tool calls.
+_RESERVED = re.compile(r"</?(?:error|evidence|gq_state|think|init_gq|retrieve|evolve|answer)\b", re.I)
+_SHORT = """You answer temporal knowledge graph questions by building and revising an evidence graph. Use the question and returned evidence only. Each turn contains a short public <think> summary of the evidence or action purpose followed by exactly one action below. Use strict JSON inside the first three tags. Never emit environment messages, Markdown or tool calls.
 
 <init_gq>{"edges":[{"id":"e1","s":"entity","r":"relation","o":"?x"}],"constraints":[],"target":"?x"}</init_gq>
 Start here. Use surface names and variables. Optional temporal constraints have id, type, target and ref. Types are BEFORE, AFTER, IMMEDIATELY_BEFORE, IMMEDIATELY_AFTER, OVERLAP (group of edge IDs), EXPLICIT_WINDOW (t_min,t_max). BEFORE/AFTER can use strict or relaxed mode and a question-stated offset_days or offset_years.
@@ -22,11 +22,38 @@ One edge only. Use probe_pair for two known endpoints or slice_timeline for an i
 Bind the pending edge using returned IDs only. Other operations are bind_cands (cand_ids), bind_slice_all, revise_edge (s,r,o), prune_entities (keep or exclude), add_edge (id,s,r,o), update_constraint (id and changed fields), drop_edge. Filter a group with t_cond when needed. Inspect <gq_state> after each change.
 <answer>canonical answer</answer>
 Give the requested answer format using bound entities or time computations. Give No Answer only with observed empty or disjoint evidence."""
+# The original student files and replay receipts are immutable.
+LEGACY_PROMPTS = {"standard": _ORIGINAL, "compact": _SHORT}
+PROTOCOL = "graph-readout-v1"
+_GUIDE = """
+Use probe on one edge with one or two known endpoints. Use slice with a valid group_id or a canonical edge. An <error> observation leaves the graph and handles unchanged. Correct the action within the turn budget. At most two corrections per episode.
+For BEFORE or AFTER with an explicit offset_days or offset_years you can set target_endpoint and ref_endpoint independently to ts or te. Defaults are te vs ts for BEFORE and ts vs te for AFTER. MEETS means a shared endpoint with zero elapsed days.
+Choose the final operation yourself. Prefer a JSON object inside <answer> to read the full bound graph, including folded results. Examples:
+<answer>{"op":"project","var":"?x"}</answer>
+<answer>{"op":"project","edge_id":"e1","field":"o"}</answer>
+Use s, r or o for subject, relation or object. A shared variable takes the intersection of its bound values.
+Time operations take edge_id or edges. Select only the occurrences needed before binding.
+<answer>{"op":"endpoint","edge_id":"e1","field":"ts"}</answer> uses raw ts or te. Optional format year or month.
+<answer>{"op":"duration","edge_id":"e1","format":"days"}</answer>
+<answer>{"op":"sum_duration","edges":["e1","e2"],"reduce":"sum","format":"ymd"}</answer> also supports mean and optional merge=true.
+<answer>{"op":"intersection","edges":["e1","e2"],"format":"pair"}</answer> or union. A union must be connected unless components=true.
+Formats: pair (start, end), range start and end, difference end - start, number elapsed days, days with unit, ymd in 365-day years and 30-day months.
+<answer>{"op":"rank","edges":["e1","e2","e3"],"by":"te","target":"e1"}</answer> gives a one-based rank. Use by ts, te or duration and order asc or desc. For sorted output replace target with field s, r, o or edge_id and optionally k.
+Literal text answers remain valid. Give <answer>No Answer</answer> only for established empty or contradictory evidence. Never invent an error or other observation."""
+SYSTEM_PROMPT = (_ORIGINAL.replace("probe_pair|probe_entity|slice_timeline", "probe|slice")
+                 .replace("ONLY the final canonical answer", "one graph readout or canonical answer")
+                 .replace("<canonical entity name(s), timestamp/interval, duration, rank, or No Answer>",
+                          "<readout JSON object, literal answer, or No Answer>") + "\n" + _GUIDE)
+COMPACT_PROMPT = (_SHORT.replace("probe_entity", "probe").replace(
+    "Use probe_pair for two known endpoints or slice_timeline for an identified group.",
+    "Use probe or slice.") + "\n" + _GUIDE)
 STUDENT_PROMPTS = {"standard": SYSTEM_PROMPT, "compact": COMPACT_PROMPT}
+MODES = {"probe": "probe", "slice": "slice", "probe_entity": "probe", "probe_pair": "probe",
+         "slice_timeline": "slice"}
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
 _EDGE = {"id", "s", "r", "o"}
 _CONSTRAINT = {"id", "type", "target", "ref", "group", "mode", "t_min", "t_max",
-               "offset_days", "offset_years"}
+               "offset_days", "offset_years", "target_endpoint", "ref_endpoint"}
 _RETRIEVE = {"edge_id", "mode", "group_id", "hint", "t_cond", "t_filter", "order", "limit"}
 _OPS = {
     "bind_group": ({"edge_id", "group_id"}, {"t_cond"}),
@@ -69,7 +96,7 @@ def _fields(obj, required, optional=(), *, path="action"):
         if name in obj and (not isinstance(obj[name], str) or not _ID.fullmatch(obj[name])):
             raise ProtocolError("A single ID is required")
     for name in ("s", "r", "o", "target", "ref", "mode", "hint", "group_id",
-                 "order", "t_cond", "type", "t_min", "t_max"):
+                 "order", "t_cond", "type", "t_min", "t_max", "target_endpoint", "ref_endpoint"):
         if name in obj and obj[name] is not None and not isinstance(obj[name], str):
             raise ProtocolError(f"Invalid {name}")
     for name in ("group", "cand_ids", "keep", "exclude"):
@@ -99,13 +126,16 @@ def parse_action(text):
     tag, body = match[2], match[3].strip()
     if not body:
         raise ProtocolError("Empty action")
-    if tag == "answer":
+    if tag == "answer" and not body.startswith("{"):
         return tag, body
     try:
         payload = json.loads(body, object_pairs_hook=_unique)
     except json.JSONDecodeError as exc:
         raise ProtocolError("Invalid JSON") from exc
-    if tag == "init_gq":
+    if tag == "answer":
+        if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+            raise ProtocolError("A graph readout needs an op")
+    elif tag == "init_gq":
         _fields(payload, {"edges", "target"}, {"constraints"})
         if not isinstance(payload["edges"], list) or not isinstance(payload.get("constraints", []), list):
             raise ProtocolError("Use lists of edges and constraints")
@@ -115,6 +145,9 @@ def parse_action(text):
             _fields(item, {"id", "type"}, _CONSTRAINT, path=f"constraints[{i}]")
     elif tag == "retrieve":
         _fields(payload, {"edge_id", "mode"}, _RETRIEVE)
+        if payload["mode"] not in MODES:
+            raise ProtocolError("Use probe or slice")
+        payload["mode"] = MODES[payload["mode"]]
     else:
         _fields(payload, {"ops"})
         if not isinstance(payload["ops"], list) or not payload["ops"]:

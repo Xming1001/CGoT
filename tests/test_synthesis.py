@@ -9,14 +9,17 @@ from unittest.mock import Mock, patch
 from contextlib import redirect_stdout
 from importlib.util import find_spec
 
+from bi_layer_agent.clean_splits import fingerprint, write
 from bi_layer_agent.datasets import QA
+from bi_layer_agent.export_sft import audit_dialogue, audit_export, export_row, replay_candidate
 from bi_layer_agent.hybrid_engine import HybridEngine
-from bi_layer_agent.prompts import SYSTEM_PROMPT
+from bi_layer_agent.prompts import LEGACY_PROMPTS, PROTOCOL, STUDENT_PROMPTS, SYSTEM_PROMPT, parse_action
 from bi_layer_agent.rollout import QWEN, chat_ids
-from bi_layer_agent.sft_data_gen import (TEACHER_INSTRUCTIONS, RemoteTeacher, RequestExhausted,
+from bi_layer_agent.sft_data_gen import (FEW_SHOT, TEACHER_INSTRUCTIONS, RemoteTeacher, RequestExhausted,
                                           ResponsesTeacher, collect, student_tokenizer)
 from tests.test_environment import FACTS, TRACE, TinyTokenizer
-from bi_layer_agent.train_sft import masked_turns
+from bi_layer_agent.train_sft import masked_turns, select_sft, upgrade_protocol
+from bi_layer_agent.zero_leakage_audit import digest, save_json
 
 
 class SynthesisTests(unittest.TestCase):
@@ -87,6 +90,116 @@ class SynthesisTests(unittest.TestCase):
         self.assertNotIn("Retry current turn", json.dumps(samples))
         self.assertNotIn("Guess", json.dumps(samples))
         self.assertNotIn("oops", json.dumps(samples))
+        self.assertFalse(any("<error>" in m["content"] for m in samples[0]["messages"][1:]))
+
+    def reviewed(self, *, symbolic):
+        qa = QA("Who immediately preceded Attlee?", ["Churchill"], "hard", "before_last", "q")
+        src = dict(qlabel="Multiple", qtype="before_last", question=qa.question,
+                   answers=qa.answers, source={"id": qa.qid}, sft_key="fixture")
+        actions = [s.replace("<think></think>", "<think>" + "word " * 35 + "</think>") for s in TRACE]
+        if symbolic:
+            actions[-1] = actions[-1].replace("Churchill", '{"op":"project","var":"?who"}')
+        engine, tok = HybridEngine(FACTS), WordTokenizer()
+        stream = iter(actions)
+        sample, = collect(engine, lambda _: next(stream), [qa], target=1, attempts=1,
+                          target_tokenizer=tok, dry_run=True)
+        info = replay_candidate(engine, tok, qa, sample)
+        receipt = dict(id=qa.qid, dataset="multitq", sft_key=src["sft_key"], source=src["source"],
+                       split="train", bucket="Multiple/before_last", phase="primary", sample=1,
+                       replay_ok=True, corrected=info["corrected"], grounded=info["gate"],
+                       exact_set_em=info["exact_set_em"], set_f1=info["f1"])
+        if symbolic:
+            receipt["readout_values"] = info["readout_values"]
+        return src, receipt, sample["messages"]
+
+    def test_replayed_symbolic_answer_uses_receipt_for_both_variants(self):
+        src, receipt, messages = self.reviewed(symbolic=True)
+        self.assertEqual(receipt["readout_values"], ["Churchill"])
+        receipt["messages_sha256"] = digest(messages)
+        for variant in STUDENT_PROMPTS:
+            row = export_row(dict(receipt, messages=messages), variant)
+            self.assertNotIn("readout_values", row)
+            def audit(r):
+                return audit_dialogue(row, r, src, variant, {"multitq": {"hints": {}}})
+            self.assertEqual(audit(receipt), ["Churchill"])
+            for values in (None, [], ["Attlee"], ["Churchill", "Churchill"]):
+                with self.assertRaises(ValueError):
+                    audit(dict(receipt, readout_values=values))
+            row["messages"][-1]["content"] = row["messages"][-1]["content"].replace("?who", "?other")
+            with self.assertRaisesRegex(ValueError, "modified dialogue"):
+                audit(receipt)
+        answers = [parse_action(line)[1] for line in FEW_SHOT.splitlines() if "<answer>" in line]
+        self.assertEqual([a["op"] for a in answers], ["project", "rank"])
+        self.assertNotRegex(TEACHER_INSTRUCTIONS, "probe_pair|probe_entity|slice_timeline")
+
+    def test_refresh_rebuilds_observations_and_replays_equivalent_action(self):
+        from bi_layer_agent.refresh_sft import refresh_row
+        src, receipt, messages = self.reviewed(symbolic=False)
+        qa = QA(src["question"], src["answers"], "hard", "before_last", receipt["id"])
+        messages[0]["content"] = LEGACY_PROMPTS["standard"]
+        messages[3]["content"] = "<gq_state step=\"0\">stale</gq_state>"
+        receipt["messages_sha256"] = digest(messages)
+        row = export_row(dict(receipt, messages=messages), "standard")
+        migrated = refresh_row(row, receipt, qa, HybridEngine(FACTS), WordTokenizer())
+        self.assertEqual(migrated["previous_messages_sha256"], digest(messages))
+        self.assertEqual(migrated["messages_sha256"], digest(migrated["messages"]))
+        self.assertEqual(migrated["readout_values"], ["Churchill"])
+        self.assertNotIn("stale", migrated["messages"][3]["content"])
+        self.assertIn("stale", row["messages"][3]["content"])
+        self.assertEqual(parse_action(migrated["messages"][-1]["content"])[1]["op"], "project")
+        for variant in STUDENT_PROMPTS:
+            exported = export_row(migrated, variant)
+            pred = audit_dialogue(exported, migrated, src, variant, {"multitq": {"hints": {}}})
+            self.assertEqual(pred, ["Churchill"])
+        with patch("bi_layer_agent.symbolic_conversion.choose_readout",
+                   return_value={"op": "project", "edge_id": "e1", "field": "s"}):
+            with self.assertRaisesRegex(ValueError, "Non-equivalent readout"):
+                refresh_row(row, receipt, qa, HybridEngine(FACTS), WordTokenizer())
+
+    def test_original_replay_hash_before_in_memory_protocol_upgrade(self):
+        src, receipt, messages = self.reviewed(symbolic=False)
+        messages[0]["content"] = LEGACY_PROMPTS["standard"]
+        for i, message in enumerate(messages):
+            if message["content"].startswith("<evidence "):
+                body = messages[i-1]["content"].split("<retrieve>")[1].split("</retrieve>")[0]
+                mode = json.loads(body)["mode"]
+                message["content"] = message["content"].replace('mode="probe"', f'mode="{mode}"').replace(
+                    'mode="slice"', f'mode="{mode}"')
+        receipt["messages_sha256"] = digest(messages)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write(root / "replay_receipts.jsonl", [receipt])
+            save_json(root / "retention.json", {"buckets": {"x": {"kept": 1}},
+                                                "phases": {"primary": {"accepted": 1}}})
+            (root / "RETENTION.md").touch()
+            for variant, prompt in LEGACY_PROMPTS.items():
+                row = export_row(dict(receipt, messages=messages), variant)
+                write(root / "strict" / f"sft.{variant}.jsonl", [row])
+                (root / f"student.{variant}.txt").write_text(prompt + "\n")
+            report = {"status": "passed", "strict_only": True, "scope": "final"}
+            args = (root, {("multitq", "q"): src}, report, {"sft": set()}, {"sft": set()})
+            files = audit_export(*args)
+            report["files"] = {str(p.relative_to(root)): fingerprint(p) for p in files}
+            save_json(root / "zero_leakage_audit.json", report)
+            for variant, prompt in STUDENT_PROMPTS.items():
+                path = root / "strict" / f"sft.{variant}.jsonl"
+                (sample,), meta = select_sft(path, "multitq")
+                self.assertEqual(meta["protocol"], PROTOCOL)
+                self.assertEqual(upgrade_protocol(sample), sample)
+                self.assertEqual(sample["messages"][0]["content"], prompt)
+                self.assertEqual(sample["messages"][-1], json.loads(path.read_text())["messages"][-1])
+                self.assertEqual(fingerprint(path), report["files"][str(path.relative_to(root))])
+                for old, new in zip(messages[1:], sample["messages"][1:]):
+                    text = old["content"]
+                    if "<retrieve>" in text or text.startswith("<evidence "):
+                        text = text.replace("probe_entity", "probe").replace("probe_pair", "probe")
+                        text = text.replace("slice_timeline", "slice")
+                    self.assertEqual(new["content"], text)
+            (root / "student.standard.txt").write_text(SYSTEM_PROMPT + "\n")
+            with self.assertRaisesRegex(ValueError, "prompt file differs"):
+                audit_export(*args)
+            with self.assertRaisesRegex(ValueError, "audited selection"):
+                select_sft(root / "strict/sft.standard.jsonl")
 
     def test_divergent_replay_is_rejected(self):
         qa = QA("Who immediately preceded Attlee?", ["Churchill"], "easy", "equal", "q")

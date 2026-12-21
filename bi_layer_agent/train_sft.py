@@ -4,11 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 from collections import Counter
 from pathlib import Path
 
 from .datasets import rows
-from .prompts import STUDENT_PROMPTS, parse_action, has_think
+from .prompts import LEGACY_PROMPTS, MODES, PROTOCOL, STUDENT_PROMPTS, parse_action, has_think
 from .rollout import QWEN, chat_ids, encode_action, load_model, turn_end
 
 SFT_DATASETS = ("all", "multitq", "cron")
@@ -77,6 +78,7 @@ def build_optimizer(model, learning_rate):
 
 
 def require_sft_file(path):
+    from .export_sft import prompt_file_family
     from .zero_leakage_audit import verify_lock
     path = Path(path).resolve()
     mixed = path.parent.name == "with_no_answer"
@@ -90,6 +92,9 @@ def require_sft_file(path):
         raise ValueError("A separately audited supplement is required for mixed SFT")
     summary = report["combined_sft" if mixed else "final_sft"]
     expected = path.name.split(".")[1]
+    prompt = root / f"student.{expected}.txt"
+    verify_lock(root, prompt, final=True)
+    system = prompt_file_family(prompt, expected)[expected]
     seen = set()
     counts = Counter()
     derived_count = 0
@@ -104,7 +109,7 @@ def require_sft_file(path):
         derived_count += derived
         if (sample["dataset"] not in SFT_DATASETS[1:] or identity in seen
                 or sample["split"] != "train" or sample["prompt_variant"] != expected
-                or sample["messages"][0]["content"] != STUDENT_PROMPTS[expected]):
+                or sample["messages"][0]["content"] != system):
             raise ValueError("Duplicate, nontraining or inconsistent SFT record")
         seen.add(identity)
         counts[sample["dataset"]] += 1
@@ -114,12 +119,39 @@ def require_sft_file(path):
     return expected
 
 
+def upgrade_protocol(sample):
+    """Adapt an already verified row in memory, preserving the original loss targets."""
+    variant = sample["prompt_variant"]
+    system = sample["messages"][0]["content"]
+    if system == STUDENT_PROMPTS[variant]:
+        return sample
+    if system != LEGACY_PROMPTS[variant]:
+        raise ValueError("Unexpected student prompt")
+    messages = [dict(m) for m in sample["messages"]]
+    messages[0]["content"] = STUDENT_PROMPTS[variant]
+    for m in messages[2:]:
+        text = m["content"]
+        if m["role"] == "assistant" and "<retrieve>" in text:
+            # Keep even the original spacing and key order wherever possible.
+            _, action = parse_action(text)
+            prefix, _, rest = text.partition("<retrieve>")
+            body, _, suffix = rest.partition("</retrieve>")
+            updated = re.sub(r'("mode"\s*:\s*")[^"]+"', rf'\g<1>{action["mode"]}"', body, count=1)
+            if json.loads(updated) != action:  # Escaped key or nested string.
+                updated = json.dumps(action, ensure_ascii=False, separators=(",", ":"))
+            m["content"] = prefix + "<retrieve>" + updated + "</retrieve>" + suffix
+        elif m["role"] == "user" and text.startswith("<evidence "):
+            m["content"] = re.sub(r'^(<evidence [^>]*\bmode=")([^"]+)"',
+                                  lambda x: x[1] + MODES[x[2]] + '"', text, count=1)
+    return dict(sample, messages=messages)
+
+
 def select_sft(path, dataset="all", max_turns=10):
     """Verify the complete export before selecting in memory. Never create a partial lock."""
     variant = require_sft_file(path)
     if dataset not in SFT_DATASETS:
         raise ValueError(f"Unknown SFT dataset: {dataset}")
-    samples = [r for r in rows(path) if dataset == "all" or r["dataset"] == dataset]
+    samples = [upgrade_protocol(r) for r in rows(path) if dataset == "all" or r["dataset"] == dataset]
     if not samples:
         raise ValueError(f"No SFT examples for {dataset}")
     actions = 0
@@ -128,7 +160,7 @@ def select_sft(path, dataset="all", max_turns=10):
         if not 0 < n <= max_turns:
             raise ValueError("SFT trajectory outside the configured turn budget")
         actions += n
-    return samples, {"prompt_variant": variant, "sft_dataset": dataset,
+    return samples, {"prompt_variant": variant, "sft_dataset": dataset, "protocol": PROTOCOL,
                      "sft_rows": len(samples), "sft_actions": actions}
 
 
@@ -154,6 +186,9 @@ def masked_turns(sample, tokenizer, *, spell_tags=True):
             raise ValueError("Missing SFT action summary")
         prefix = chat_ids(tokenizer, messages[:i], spell_tags=spell_tags)
         response = encode_action(message["content"], tokenizer, spell_tags=spell_tags)
+        if structured and tokenizer.decode(response, skip_special_tokens=False,
+                                          clean_up_tokenization_spaces=False) != message["content"]:
+            raise ValueError("Tokenizer changed a supervised SFT action")
         # The student export masks template tokens. Legacy pilots trained the
         # turn delimiter too. Rollout always stops on the base's turn delimiter.
         eos = turn_end(tokenizer)

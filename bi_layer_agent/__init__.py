@@ -13,7 +13,8 @@ require peft. Online GRPO uses the external Temp-R1 verl package.
 from .schema import QueryEdge, TemporalFact, TimeSpan, TimelineConstraint, parse_span
 from .bi_layer_graph import BiLayerEvidenceGraph
 from .bi_layer_env import BiLayerEnv
+from .readout import readout
 from .hybrid_engine import HybridEngine, VocabGrounder
 
-__all__ = ["BiLayerEvidenceGraph", "BiLayerEnv", "HybridEngine", "VocabGrounder",
+__all__ = ["BiLayerEvidenceGraph", "BiLayerEnv", "HybridEngine", "VocabGrounder", "readout",
            "QueryEdge", "TemporalFact", "TimeSpan", "TimelineConstraint", "parse_span"]

@@ -15,6 +15,7 @@ from .prompts import STUDENT_PROMPTS, SYSTEM_PROMPT
 MODELS = Path(__file__).resolve().parent.parent / "models"
 E5 = Path(os.environ.get("BILAYER_E5", MODELS / "e5-base-v2")).expanduser()
 QWEN = Path(os.environ.get("BILAYER_MODEL", MODELS / "Qwen3-4B-Instruct-2507")).expanduser()
+ACTION_STOPS = ["</init_gq>", "</retrieve>", "</evolve>", "</answer>"]
 
 # The Qwen base template also handles tools, tool_calls and tool messages.
 # BiLayer only needs plain role/content turns, including the full assistant history.
@@ -88,9 +89,14 @@ def encode_action(text, tokenizer, *, spell_tags=True):
     if not replacements:
         return ids
     tokens = [piece for token in ids for piece in replacements.get(token, (token,))]
-    if tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != text:
-        raise ValueError("Delimiter encoding changed action text")
-    return tokens
+    # This is only a spelling preference. Normalizing tokenizers can change
+    # exploratory text. Never abort a batch over a failed delimiter rewrite.
+    try:
+        if tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) == text:
+            return tokens
+    except ValueError:
+        pass
+    return ids
 
 
 @dataclass
@@ -167,52 +173,153 @@ def load_model(name, device, adapter=None, *, train=False, rank=16, full=False, 
 
 
 class LocalPolicy:
-    def __init__(self, model, tokenizer, *, max_tokens=512, temperature=0.0):
+    def __init__(self, model, tokenizer, *, max_tokens=512, temperature=0.0, batch_size=8):
+        if batch_size < 1:
+            raise ValueError("A generation batch requires at least one prompt")
         self.model, self.tokenizer = model, configure_tokenizer(tokenizer)
         self.max_tokens, self.temperature = max_tokens, temperature
+        self.batch_size = batch_size
+        self._action_stop = None
 
     def __call__(self, messages):
+        # A caller supplying only text (e.g. a local teacher) has no sampled IDs.
+        # Keep the native tokenization for a non-round-tripping exploration turn.
+        try:
+            ids = chat_ids(self.tokenizer, messages)
+        except ValueError:
+            ids = chat_ids(self.tokenizer, messages, spell_tags=False)
+        return self.generate_batch([ids])[0]
+
+    def generate_batch(self, prompts):
+        """Bucket by length for HF generation, then restore the caller's order."""
+        order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+        result = [None] * len(prompts)
+        for start in range(0, len(order), self.batch_size):
+            indices = order[start:start + self.batch_size]
+            for i, turn in zip(indices, self._generate([prompts[j] for j in indices]), strict=True):
+                result[i] = turn
+        return result
+
+    def _generate(self, prompts):
         import torch
-        from transformers import GenerationConfig
-        ids = chat_ids(self.tokenizer, messages)
-        inputs = torch.tensor([ids], device=self.model.device)
-        eos = self.model.generation_config.eos_token_id or self.tokenizer.eos_token_id
+        from transformers import GenerationConfig, StopStringCriteria, StoppingCriteriaList
+        if self._action_stop is None:
+            self._action_stop = StopStringCriteria(self.tokenizer, ACTION_STOPS)
+        eos = self.model.generation_config.eos_token_id
+        if eos is None:
+            eos = self.tokenizer.eos_token_id
         ends = list(eos) if isinstance(eos, (list, tuple)) else [eos]
         eos = list(dict.fromkeys(x for x in ends + [turn_end(self.tokenizer)] if x is not None))
+        pad = self.tokenizer.pad_token_id
+        if pad is None:
+            pad = eos[0] if eos else 0
+        width = max(map(len, prompts))
+        device = self.model.device
+        inputs = torch.tensor([[pad] * (width - len(ids)) + ids for ids in prompts], device=device)
+        lengths = torch.tensor([len(ids) for ids in prompts], device=device)
+        mask = (torch.arange(width, device=device)[None] >= (width - lengths[:, None])).long()
+        # HF pads rows that finish early, and pad may itself be an EOS or even a
+        # sampled token. Record each action's first stop on device before padding.
+        stops = torch.full_like(lengths, self.max_tokens)
+
+        def stop_on_action(input_ids, scores, **kwargs):
+            matched = self._action_stop(input_ids, scores)
+            stops.masked_fill_(matched & (stops == self.max_tokens), input_ids.shape[1] - width)
+            return matched
+
         config = GenerationConfig(
             max_new_tokens=self.max_tokens, do_sample=self.temperature > 0,
             temperature=self.temperature or 1.0, top_k=0 if self.temperature else 50,
-            top_p=1.0, repetition_penalty=1.0, eos_token_id=eos,
-            stop_strings=["</init_gq>", "</retrieve>", "</evolve>", "</answer>"],
-            pad_token_id=self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None
-            else self.tokenizer.eos_token_id, use_cache=True)
+            top_p=1.0, repetition_penalty=1.0, eos_token_id=eos or None,
+            pad_token_id=pad, use_cache=True)
         self.model.eval()
         with torch.no_grad():
-            output = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs),
-                                         generation_config=config, tokenizer=self.tokenizer,
+            output = self.model.generate(input_ids=inputs, attention_mask=mask, generation_config=config,
+                                         stopping_criteria=StoppingCriteriaList([stop_on_action]),
                                          use_model_defaults=False)
-        completion = output[0, len(ids):].tolist()
-        content = completion[:-1] if completion and completion[-1] in eos else completion
-        text = self.tokenizer.decode(content, skip_special_tokens=False,
-                                     clean_up_tokenization_spaces=False)
-        return Turn(text, ids, completion)
+        for ids, row, stop in zip(prompts, output[:, width:].tolist(), stops.tolist(), strict=True):
+            completion = row[:stop]
+            for i, token in enumerate(completion):
+                if token in eos:
+                    completion = completion[:i+1]
+                    break
+            content = completion[:-1] if completion and completion[-1] in eos else completion
+            text = self.tokenizer.decode(content, skip_special_tokens=False,
+                                         clean_up_tokenization_spaces=False)
+            yield Turn(text, ids, completion)
+
+
+def _next_prompt(env, tokenizer, fragments):
+    """Append only the fresh observation. Never re-encode sampled actions."""
+    template = getattr(configure_tokenizer(tokenizer), "chat_template", None)
+    content = env.messages[-1]["content"]
+    if not env.samples:
+        # All groups use one system template. Encode each repeated question once.
+        if content not in fragments:
+            fragments[content] = chat_ids(tokenizer, env.messages, spell_tags=False)
+        return fragments[content].copy()
+    prior = env.samples[-1]
+    if template not in (CHATML, LLAMA3) or not prior.prompt:
+        # Other chat templates may transform earlier messages. The updater can
+        # process non-prefix turns independently with their actual sampled IDs.
+        return chat_ids(tokenizer, env.messages, spell_tags=False)
+    ids = prior.prompt + prior.completion
+    end = turn_end(tokenizer)
+    if not prior.completion or prior.completion[-1] != end:
+        ids.append(end)
+    if content not in fragments:
+        rendered = tokenizer.apply_chat_template([env.messages[-1]], tokenize=False,
+                                                 add_generation_prompt=True, tools=None)
+        if template == LLAMA3:
+            rendered = rendered.removeprefix(tokenizer.bos_token)
+        else:
+            rendered = "\n" + rendered
+        fragments[content] = tokenizer.encode(rendered, add_special_tokens=False)
+    ids.extend(fragments[content])
+    return ids
+
+
+def rollout_batch(engine, policy, questions, *, hints=None, max_turns=10, timeline=True, dynamic=True,
+                  system_prompt=SYSTEM_PROMPT, max_retries=2):
+    """Advance one independent graph per trajectory and batch only unfinished conversations."""
+    tokenizer = getattr(policy, "tokenizer", None)
+    episodes = []
+    if hints is None:
+        hints = [""] * len(questions)
+    for question, hint in zip(questions, hints, strict=True):
+        env = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=max_turns, timeline=timeline,
+                         dynamic=dynamic, max_retries=max_retries)
+        env.reset(question, hint, system_prompt=system_prompt)
+        env.samples = []
+        episodes.append(env)
+    active = episodes
+    generate = getattr(policy, "generate_batch", None)
+    while active:
+        if generate is not None:
+            fragments = {}
+            prompts = [_next_prompt(env, tokenizer, fragments) for env in active]
+            turns = generate(prompts)
+        else:
+            turns = (policy([dict(m) for m in env.messages]) for env in active)
+        remaining = []
+        for env, turn in zip(active, turns, strict=True):
+            if isinstance(turn, str):
+                turn = Turn(turn, [], [])
+            env.samples.append(turn)
+            if turn.prompt:
+                env.stats.context_tokens.append(len(turn.prompt))
+            env.step(turn.text)
+            if not env.done:
+                remaining.append(env)
+        active = remaining
+    return episodes
 
 
 def rollout(engine, policy, question, *, hint="", max_turns=10, timeline=True, dynamic=True,
-            system_prompt=SYSTEM_PROMPT):
-    env = BiLayerEnv(engine, tokenizer=getattr(policy, "tokenizer", None),
-                     max_turns=max_turns, timeline=timeline, dynamic=dynamic)
-    env.reset(question, hint, system_prompt=system_prompt)
-    env.samples = []
-    while not env.done:
-        turn = policy([dict(m) for m in env.messages])
-        if isinstance(turn, str):
-            turn = Turn(turn, [], [])
-        env.samples.append(turn)
-        if turn.prompt:
-            env.stats.context_tokens.append(len(turn.prompt))
-        env.step(turn.text)
-    return env
+            system_prompt=SYSTEM_PROMPT, max_retries=2):
+    return rollout_batch(engine, policy, [question], hints=[hint], max_turns=max_turns,
+                         timeline=timeline, dynamic=dynamic, system_prompt=system_prompt,
+                         max_retries=max_retries)[0]
 
 
 def common_args(parser, *, training=False):
@@ -229,8 +336,8 @@ def common_args(parser, *, training=False):
     parser.add_argument("--adapter")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--e5", default=str(E5) if E5.exists() else "intfloat/e5-base-v2")
-    parser.add_argument("--retriever-device", default="cpu",
-                        help="Device for vocabulary index construction only. Online queries use CPU.")
+    parser.add_argument("--retriever-device", default="auto",
+                        help="E5 index and online query device. Auto prefers CUDA when available.")
     parser.add_argument("--lexical-only", action="store_true",
                         help="Explicit offline mode without dense grounding")
     parser.add_argument("--max-turns", "--max_turns", type=int, default=10)

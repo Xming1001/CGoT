@@ -3,6 +3,8 @@ transformers==4.56.1
 accelerate>=0.34.2,<2
 numpy==1.26.4
 faiss-cpu==1.9.0.post1
-ray==2.43.0
+ray[cgraph]==2.48.0
+vllm==0.11.0
+opencv-python-headless==4.11.0.86
 tensordict>=0.8,<0.11
 safetensors>=0.4

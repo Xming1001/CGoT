@@ -8,6 +8,7 @@ import unittest
 
 from bi_layer_agent.prompts import SYSTEM_PROMPT
 from bi_layer_agent.rollout import QWEN, chat_ids, configure_tokenizer, turn_end
+from bi_layer_agent.train_grpo import group_advantages
 from bi_layer_agent.train_sft import masked_turns
 
 
@@ -34,6 +35,28 @@ def header_tokenizer():
     encoder.decoder = decoders.ByteLevel()
     return configure_tokenizer(PreTrainedTokenizerFast(tokenizer_object=encoder, bos_token=specials[0],
                                                        eos_token=specials[1], additional_special_tokens=specials[2:]))
+
+
+class GroupAdvantageTests(unittest.TestCase):
+    def test_all_wrong_small_progress_gap_has_limited_advantage(self):
+        adv = group_advantages([0.15] + [0.05] * 7)
+        self.assertLessEqual(max(adv), 0.40)
+        self.assertAlmostEqual(adv[0], 0.35)
+        self.assertAlmostEqual(sum(adv), 0.)
+
+    def test_one_correct_rollout_retains_strong_advantage(self):
+        adv = group_advantages([1.15] + [0.15] * 7)
+        self.assertGreater(adv[0], 2.)
+        self.assertAlmostEqual(adv[0], 7 / 8 ** 0.5)
+        self.assertAlmostEqual(sum(adv), 0.)
+
+    def test_group_of_eight(self):
+        scores = [0.] * 4 + [1.] * 4
+        adv = group_advantages(scores)
+        self.assertAlmostEqual(sum(adv), 0.)
+        self.assertEqual(len(adv), 8)
+        self.assertGreater(adv[-1], adv[0])
+        self.assertEqual(group_advantages([1.] * 8), [0.] * 8)
 
 
 @unittest.skipUnless(find_spec("transformers") and find_spec("torch"), "Requires local CPU PyTorch")
@@ -103,15 +126,6 @@ class BaseCompatibility(unittest.TestCase):
                 (-logp.mean()).backward()
                 self.assertTrue(all(p.grad is not None for p in actor.parameters()))
                 self.assertTrue(all(p.grad is None for p in ref.parameters()))
-
-    def test_verl_group_of_eight(self):
-        from bi_layer_agent.train_grpo import group_advantages
-        scores = [0.,0.,0.,0.,1.,1.,1.,1.]
-        adv = group_advantages(scores)
-        self.assertAlmostEqual(sum(adv), 0.)
-        self.assertEqual(len(adv), 8)
-        self.assertGreater(adv[-1], adv[0])
-        self.assertEqual(group_advantages([1.] * 8), [0.] * 8)
 
     def test_sixteen_groups_one_update_and_equal_question_weight(self):
         from types import SimpleNamespace

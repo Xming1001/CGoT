@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from statistics import mean
 from itertools import product
 
+from .bi_layer_env import REPAIR_PENALTY
+from .readout import readout, format_duration as _duration
 from .schema import NEG_INF, POS_INF, TimeSpan, format_day
+
+UNGROUNDED_GATE = 0.1
+FALSE_REFUSAL_PENALTY = 0.10
 
 
 def normalize(value):
@@ -49,6 +54,10 @@ def _answer_key(value):
     return "no answer" if text == "null" else text
 
 
+def is_refusal(values):
+    return len(values) == 1 and _answer_key(values[0]) == "no answer"
+
+
 def metrics(predictions, answers):
     pred = [_answer_key(p) for p in predictions]
     p, g = set(pred), set(map(_answer_key, answers))
@@ -56,12 +65,6 @@ def metrics(predictions, answers):
     exact = float(bool(g) and p == g)
     f1 = 2 * len(p & g) / max(1, len(p) + len(g))
     return {"hits_at_1": hits, "exact_set_em": exact, "f1": f1}
-
-
-def _duration(days):
-    years, rem = divmod(int(days), 365)
-    months, days = divmod(rem, 30)
-    return f"{years} years, {months} months, {days} days, 0 hours, 0 minutes, 0 seconds"
 
 
 def _values(span):
@@ -242,10 +245,18 @@ def interval_refusal(graph, operation, level):
     return all(len(_union(spans)) > 1 for spans in product(*(set(b.spans) for b in facts)))
 
 
-def grounded(predictions, graph, *, kind=None, level=None):
+def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
     """Require a witness using bound KG facts, never an answer label or hidden event list."""
     if graph is None or not predictions:
         return False
+    if readout_spec is not None:
+        # Replay the selected projection on the final graph, independent of
+        # gold answers, question wording, and the truncated observation.
+        try:
+            return (predictions == readout(graph, readout_spec)
+                    and not any(_answer_key(p) == "no answer" for p in predictions))
+        except ValueError:
+            return False
     live = [e for e in graph.edges.values() if e.status != "PRUNED"]
     values = set(map(_answer_key, predictions))
     if "no answer" in values:
@@ -305,18 +316,34 @@ class Reward:
     penalty: float
 
 
-def score(env, answers, *, kind=None, level=None):
+def score(env, answers, *, kind=None, level=None, required_events=()):
     if env.error or env.graph is None:
-        return Reward(-0.2, 0, 0.2, -0.2, 0, 0)
+        return Reward(-0.2, 0, UNGROUNDED_GATE, -0.2, 0, 0)
     predictions = parse_answer(env.answer, env.graph)
+    false_refusal = is_refusal(predictions) and not is_refusal(answers)
     values = metrics(predictions, answers)
     outcome = values["f1" if len(set(map(normalize, answers))) > 1 else "exact_set_em"]
-    gate = 1.0 if grounded(predictions, env.graph, kind=kind, level=level) else 0.2
+    gate = 1.0 if grounded(predictions, env.graph, kind=kind, level=level,
+                           readout_spec=getattr(env, "readout_spec", None)) else UNGROUNDED_GATE
+    if required_events and gate == 1.0:
+        # A contradiction on unrelated events cannot justify a refusal.
+        bound = tuple(sorted("|".join((b.subj, b.rel, b.obj, s.raw_ts, s.raw_te))
+                             for e in env.graph.edges.values() if e.status == "BOUND"
+                             for b in e.bindings for s in b.spans))
+        if bound != required_events:
+            gate = UNGROUNDED_GATE
     stats = env.stats
-    progress = (0.10 * stats.bindings + 0.05 * min(stats.tightenings, stats.updates)) / max(1, stats.updates)
-    progress = min(progress, 0.15)
     penalty = 0.05 * stats.repeats
-    # Missing <think> affects only the fraction of the completion format bonus.
-    fmt = 0.05 * mean(stats.think_flags) if env.answer is not None and stats.think_flags else 0.0
+    if not (outcome == 1.0 and gate == 1.0):
+        penalty += REPAIR_PENALTY * stats.soft_errors
+    if false_refusal:
+        penalty += FALSE_REFUSAL_PENALTY
+        progress = fmt = 0.0
+    else:
+        # Count only live evidence. Rebinding an edge cannot earn extra credit.
+        bound_ids = {e.edge_id for e in env.graph.edges.values() if e.status == "BOUND" and e.bindings}
+        gain = 0.10 * len(bound_ids) + 0.05 * min(stats.tightenings, stats.updates)
+        progress = min(gain / max(1, stats.updates), 0.15)
+        fmt = 0.05 * mean(stats.think_flags) if env.answer is not None and stats.think_flags else 0.0
     total = max(-0.2, min(1.2, outcome * gate + fmt + progress - penalty))
     return Reward(total, outcome, gate, fmt, progress, penalty)
