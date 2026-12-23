@@ -34,6 +34,8 @@ def _check(spec):
             raise ValueError(f"Expected a non-empty string for {key}")
     if "edge_id" in spec and "edges" in spec:
         raise ValueError("Choose edge_id or edges")
+    if spec["op"] == "project" and "field" in spec and spec["field"] not in _COLUMNS:
+        raise ValueError("Choose field s, r or o")
 
 
 def _variable_columns(edge, var):
@@ -45,8 +47,8 @@ def _select(graph, spec):
     ids = [spec["edge_id"]] if "edge_id" in spec else spec.get("edges")
     if "var" in spec:
         var = spec["var"]
-        if not var.startswith("?") or len(var) < 2 or "field" in spec:
-            raise ValueError("Use var like ?x instead of field")
+        if not var.startswith("?") or len(var) < 2:
+            raise ValueError("Use var like ?x")
         if "edge_id" not in spec and "edges" not in spec:
             ids = [key for key, edge in graph.edges.items()
                    if edge.status == "BOUND" and _variable_columns(edge, var)]
@@ -78,6 +80,7 @@ def _project(edges, spec):
             raise ValueError("Choose field s, r or o")
         return [getattr(b, attr) for b in edge.bindings]
 
+    # A variable survives direction changes. Prefer it over a redundant field.
     # Equijoin on the selected variable without materializing a Cartesian product.
     values = None
     for edge in edges:
@@ -174,7 +177,7 @@ def _rank(edges, spec):
 
 
 def readout(graph: BiLayerEvidenceGraph, spec: dict) -> list[str]:
-    """Resolve one explicit action. Empty results never silently become a refusal."""
+    """Resolve a bound projection, including a provably empty interval result."""
     _check(spec)
     edges = _select(graph, spec)
     op = spec["op"]
@@ -187,11 +190,15 @@ def readout(graph: BiLayerEvidenceGraph, spec: dict) -> list[str]:
     elif op in ("intersection", "union"):
         if op == "intersection" and len(edges) < 2:
             raise ValueError("Intersection requires at least two edges")
+        fmt = spec.get("format", "pair")
+        if fmt not in ("pair", "range", "difference", "days", "number", "ymd"):
+            raise ValueError("Unknown interval format")
         topology = graph.compute_topology([e.edge_id for e in edges])
         spans = topology.common.spans if op == "intersection" else topology.components
-        if op == "union" and len(spans) > 1 and not spec.get("components"):
-            raise ValueError("Disconnected union. Use components=true to return all segments")
-        result = [_interval(s, spec.get("format", "pair")) for s in spans]
+        if ((op == "intersection" and not spans) or
+                (op == "union" and len(spans) > 1 and not spec.get("components"))):
+            return ["No Answer"]
+        result = [_interval(s, fmt) for s in spans]
     else:
         spans = [s for e in edges for b in e.bindings for s in b.spans]
         if op == "endpoint":

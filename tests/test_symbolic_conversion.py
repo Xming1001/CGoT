@@ -68,10 +68,41 @@ class SymbolicConversionTests(unittest.TestCase):
         self.assertIsNone(choose_readout(graph, ["6 days"]))
         self.assertIsNone(choose_readout(graph, ["2 days"]))
 
-    def test_refusals_and_unexpressible_answers_remain_literal(self):
+    def test_interval_refusals_use_only_the_named_operation_and_all_events(self):
+        graph = events([("2001-04-03",)], [("2001-04-05",)], [("2001-04-07",)])
+        for op in ("union", "intersection"):
+            graph.target_expr = f"{op} of e1, e2 and e3 intervals"
+            for text in ("No Answer", "null"):
+                spec = choose_readout(graph, [text])
+                self.assertEqual(spec, dict(op=op, edges=["e1", "e2", "e3"]))
+                self.assertEqual(readout(graph, spec), ["No Answer"])
+        for expr in ("union of e1 and e2", "intersection or union of e1 e2 e3", "time"):
+            graph.target_expr = expr
+            self.assertIsNone(choose_readout(graph, ["No Answer"]))
+        graph.target_expr = "union of e1 e2 e3"
+        graph.edges["e2"].bindings[0].spans = [parse_span("2001-04-03", "2001-04-07")]
+        # This connected chain has no common intersection. A union cannot be
+        # replaced by an intersection merely because the answer would match.
+        self.assertIsNone(choose_readout(graph, ["No Answer"]))
+
+    def test_refusal_conversion_checks_alternative_event_occurrences(self):
+        graph = events([("2001-04-03",), ("2001-04-05",)], [("2001-04-05",)])
+        graph.target_expr = "union of e1 and e2"
+        self.assertIsNone(choose_readout(graph, ["No Answer"]))
+        graph.target_expr = "intersection of e1 and e2"
+        self.assertIsNone(choose_readout(graph, ["No Answer"]))
+
+    def test_projection_fallback_prefers_variable(self):
+        graph = events([("2001-04-03",)])
+        graph.target_expr = "participant"
+        graph.edges["e1"].subj = "?who"
+        self.assertEqual(choose_readout(graph, ["A1"], hint="canonical name"),
+                         dict(op="project", var="?who"))
+
+    def test_unexpressible_answers_remain_literal(self):
         graph = events([("2001-04-03",)], [("2001-04-05",)])
         graph.target_expr = "union of e1 and e2"
-        for original in ([], ["No Answer"], ["null"], ["Yes"], ["longer"], ["(2001-04-03, 2001-04-05)"]):
+        for original in ([], ["Yes"], ["longer"], ["(2001-04-03, 2001-04-05)"]):
             self.assertIsNone(choose_readout(graph, original))
         graph.target_expr = "?unknown"
         # Multiple possible concrete projections are not a reliable substitute.

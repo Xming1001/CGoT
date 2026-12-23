@@ -156,6 +156,21 @@ class SynthesisTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Non-equivalent readout"):
                 refresh_row(row, receipt, qa, HybridEngine(FACTS), WordTokenizer())
 
+    def test_refresh_verifies_prior_symbolic_values_before_upgrading_prompts(self):
+        from bi_layer_agent.prompts import READOUT_V1_PROMPTS
+        from bi_layer_agent.refresh_sft import refresh_row
+        src, receipt, messages = self.reviewed(symbolic=True)
+        qa = QA(src["question"], src["answers"], "hard", "before_last", receipt["id"])
+        messages[0]["content"] = READOUT_V1_PROMPTS["standard"]
+        receipt["messages_sha256"] = digest(messages)
+        row = export_row(dict(receipt, messages=messages), "standard")
+        upgraded = refresh_row(row, receipt, qa, HybridEngine(FACTS), WordTokenizer())
+        self.assertEqual(upgraded["messages"][0]["content"], SYSTEM_PROMPT)
+        self.assertEqual(upgraded["readout_values"], ["Churchill"])
+        self.assertEqual(upgraded["messages"][-1], messages[-1])
+        with self.assertRaisesRegex(ValueError, "Prior symbolic values"):
+            refresh_row(row, dict(receipt, readout_values=["Attlee"]), qa, HybridEngine(FACTS), WordTokenizer())
+
     def test_original_replay_hash_before_in_memory_protocol_upgrade(self):
         src, receipt, messages = self.reviewed(symbolic=False)
         messages[0]["content"] = LEGACY_PROMPTS["standard"]

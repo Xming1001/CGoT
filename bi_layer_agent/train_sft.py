@@ -8,8 +8,9 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .bi_layer_env import DEFAULT_MAX_TURNS
 from .datasets import rows
-from .prompts import LEGACY_PROMPTS, MODES, PROTOCOL, STUDENT_PROMPTS, parse_action, has_think
+from .prompts import LEGACY_PROMPTS, READOUT_V1_PROMPTS, MODES, PROTOCOL, STUDENT_PROMPTS, parse_action, has_think
 from .rollout import QWEN, chat_ids, encode_action, load_model, turn_end
 
 SFT_DATASETS = ("all", "multitq", "cron")
@@ -125,7 +126,7 @@ def upgrade_protocol(sample):
     system = sample["messages"][0]["content"]
     if system == STUDENT_PROMPTS[variant]:
         return sample
-    if system != LEGACY_PROMPTS[variant]:
+    if system not in (LEGACY_PROMPTS[variant], READOUT_V1_PROMPTS[variant]):
         raise ValueError("Unexpected student prompt")
     messages = [dict(m) for m in sample["messages"]]
     messages[0]["content"] = STUDENT_PROMPTS[variant]
@@ -146,7 +147,7 @@ def upgrade_protocol(sample):
     return dict(sample, messages=messages)
 
 
-def select_sft(path, dataset="all", max_turns=10):
+def select_sft(path, dataset="all", max_turns=DEFAULT_MAX_TURNS):
     """Verify the complete export before selecting in memory. Never create a partial lock."""
     variant = require_sft_file(path)
     if dataset not in SFT_DATASETS:
@@ -197,14 +198,14 @@ def masked_turns(sample, tokenizer, *, spell_tags=True):
         yield {"input_ids": prefix + response, "labels": [-100]*len(prefix) + response}
 
 
-def train(model, tokenizer, path, *, dataset="all", max_turns=10, **kwargs):
+def train(model, tokenizer, path, *, dataset="all", max_turns=DEFAULT_MAX_TURNS, **kwargs):
     """Keep the file-based training API and its optimizer-step return value."""
     samples, _ = select_sft(path, dataset, max_turns)
     return _train_samples(model, tokenizer, samples, max_turns=max_turns, **kwargs)["updates"]
 
 
 def _train_samples(model, tokenizer, samples, *, epochs=1, learning_rate=2e-5, seed=42,
-                   start_weight=1.0, spell_tags=True, accumulation=1, max_turns=10):
+                   start_weight=1.0, spell_tags=True, accumulation=1, max_turns=DEFAULT_MAX_TURNS):
     import torch
     import torch.nn.functional as F
     if min(epochs, accumulation, max_turns) < 1 or learning_rate <= 0 or start_weight <= 0:
@@ -278,7 +279,7 @@ def main():
     parser.add_argument("--full-params", "--full_params", dest="finetune", action="store_const", const="full")
     parser.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto")
     parser.add_argument("--bf16", dest="precision", action="store_const", const="bf16")
-    parser.add_argument("--max-turns", "--max_turns", type=int, default=10)
+    parser.add_argument("--max-turns", "--max_turns", type=int, default=DEFAULT_MAX_TURNS)
     parser.add_argument("--gradient-accumulation-steps", "--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--check-data", action="store_true", help="Validate audited data without loading model weights")
     parser.add_argument("--device", default="cuda:0")

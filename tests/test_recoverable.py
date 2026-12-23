@@ -7,7 +7,7 @@ from bi_layer_agent.datasets import QA
 from bi_layer_agent.eval import evaluate_one, summarize
 from bi_layer_agent.hybrid_engine import HybridEngine
 from bi_layer_agent.prompts import parse_action, ProtocolError
-from bi_layer_agent.reward import parse_answer, score
+from bi_layer_agent.reward import metrics, normalize, parse_answer, score
 from bi_layer_agent.schema import TemporalFact, parse_span
 from tests.test_environment import action, evolve, policy, retrieve
 
@@ -49,17 +49,19 @@ class RecoverableGraph(unittest.TestCase):
             self.assertEqual(parse_answer(env.answer), ["r"])
             self.assertEqual(env.graph.edges["e1"].rel, "r")
 
-    def test_successful_grounded_repair_matches_clean_reward(self):
+    def test_successful_grounded_repair_has_smaller_cost(self):
         env = BiLayerEnv(self.engine)
         invalid = evolve({"op": "bind_group", "edge_id": "e1", "group_id": "missing"})
-        for retries in ([], [invalid]):
+        for retries in ([], [invalid], [invalid, invalid]):
             env.reset(self.qa.question)
             for turn in [init(), retrieve(mode="probe"), *retries, BIND, ANSWER]:
                 env.step(turn)
-            self.assertEqual(env.stats.recovered, len(retries))
+            self.assertEqual(env.stats.soft_errors, len(retries))
+            self.assertEqual(env.stats.recovered, int(bool(retries)))
             result = score(env, self.names)
-            self.assertEqual((result.outcome, result.gate, result.penalty), (1., 1., 0.))
-            self.assertAlmostEqual(result.total, 1.15)
+            self.assertEqual((result.outcome, result.gate), (1., 1.))
+            self.assertAlmostEqual(result.penalty, 0.02 * len(retries))
+            self.assertAlmostEqual(result.total, 1.15 - 0.02 * len(retries))
             partial = score(env, self.names[:-1])
             self.assertLess(partial.outcome, 1.)
             self.assertAlmostEqual(partial.penalty, len(retries) * REPAIR_PENALTY)
@@ -117,7 +119,7 @@ class RecoverableGraph(unittest.TestCase):
         env.step(ANSWER)
         result = score(env, self.names)
         self.assertEqual(result.outcome, 1.)
-        self.assertEqual(result.penalty, 0.)
+        self.assertEqual(result.penalty, 0.04)
         self.assertEqual((env.turns, env.stats.soft_errors, env.stats.recovered), (7, 2, 2))
         self.assertIsNone(env.error)
         self.assertIsNone(env.last_error)
@@ -158,20 +160,61 @@ class RecoverableGraph(unittest.TestCase):
                                                  {"id": "e2", "s": "C", "r": "r", "o": "D"}],
                                         "target": "time"})
         env = BiLayerEnv(HybridEngine(facts))
-        for answer in ({"op": "sum_duration", "edges": ["e1", "e2"], "format": "days"}, "No Answer"):
+        edges = ["e1", "e2"]
+        for answer in ({"op": "sum_duration", "edges": edges, "format": "days"}, "No Answer",
+                       {"op": "intersection", "edges": edges}, {"op": "union", "edges": edges}):
             env.reset("test")
             for turn in [graph_init, retrieve(mode="probe"), BIND, retrieve("e2", "probe"),
                          evolve({"op": "bind_group", "edge_id": "e2", "group_id": "g1"}),
                          action("answer", answer)]:
                 env.step(turn)
-            if isinstance(answer, dict):
+            self.assertEqual((env.done, env.error, env.stats.soft_errors), (True, None, 0))
+            if isinstance(answer, dict) and answer["op"] == "sum_duration":
                 self.assertEqual(score(env, ["3 days"]).gate, 1.)
                 self.assertEqual(parse_answer(env.answer), ["3 days"])
             else:
+                op = answer["op"] if isinstance(answer, dict) else "intersection"
+                self.assertEqual(parse_answer(env.answer), ["No Answer"])
+                if isinstance(answer, dict):
+                    wrong = "intersection" if op == "union" else "union"
+                    self.assertEqual(score(env, ["No Answer"], kind=wrong, level="medium").gate, 0.1)
+                    self.assertEqual(score(env, ["nonempty"], kind=op, level="medium").total, -0.1)
                 events = ("A|r|B|2000-02-28|2000-03-01", "C|r|D|2001-01-01|2001-01-02")
                 for required, expected in ((events, 1.), (("unrelated",), .1)):
-                    r = score(env, ["No Answer"], kind="intersection", level="medium", required_events=required)
+                    r = score(env, ["No Answer"], kind=op, level="medium", required_events=required)
                     self.assertEqual(r.gate, expected)
+
+    def test_icews_open_pairs_match_only_at_their_respective_boundaries(self):
+        lo, hi = "0001-01-01T00:00:00.000000", "9999-12-31T23:59:59.999999"
+        left, right = "beginning of time", "end of time"
+        finite = "2001-01-01"
+        for start, end in ((left, right), (left, finite), (finite, right)):
+            raw = f"({start}, {end})"
+            label = f"({lo if start == left else start},{hi if end == right else end})"
+            self.assertEqual(metrics([raw], [label]), dict(hits_at_1=1., exact_set_em=1., f1=1.))
+            self.assertEqual(metrics([label], [raw])["exact_set_em"], 1.)
+        for a, b in ((lo, left), (hi, right), (f"({hi}, {lo})", f"({right}, {left})"),
+                     (f"(0001-01-01, {finite})", f"({left}, {finite})"),
+                     (f"Team ({lo}, {hi})", f"Team ({left}, {right})")):
+            self.assertNotEqual(normalize(a), normalize(b))
+
+    def test_ood_open_intersection_keeps_raw_surface_and_scores_exactly(self):
+        span = parse_span("beginning of time", "end of time")
+        facts = [TemporalFact(i, name, "r", "X", span) for i, name in enumerate(("A", "B"))]
+        edges = [{"id": f"e{i}", "s": name, "r": "r", "o": "X"}
+                 for i, name in enumerate(("A", "B"), 1)]
+        turns = [action("init_gq", {"edges": edges, "target": "intersection of e1 and e2"}),
+                 retrieve(mode="probe"), BIND, retrieve("e2", "probe"),
+                 evolve({"op": "bind_group", "edge_id": "e2", "group_id": "g1"}),
+                 action("answer", {"op": "intersection", "edges": ["e1", "e2"]})]
+        qa = QA("Time?", ["(0001-01-01T00:00:00.000000, 9999-12-31T23:59:59.999999)"],
+                "hard", "intersection", "example", level="medium")
+        row, env = evaluate_one(HybridEngine(facts), policy(turns), qa)
+        self.assertEqual(row["predictions"], ["(beginning of time, end of time)"])
+        self.assertEqual(env.graph.edges["e1"].bindings[0].spans[0].raw_ts, "beginning of time")
+        self.assertEqual(env.graph.edges["e2"].bindings[0].spans[0].raw_te, "end of time")
+        self.assertTrue(row["grounded_correct"])
+        self.assertEqual(row["exact_set_em"], 1.)
 
     def test_false_refusals_have_an_answerable_denominator(self):
         rows = []

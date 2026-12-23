@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .bi_layer_env import BiLayerEnv
+from .bi_layer_env import BiLayerEnv, DEFAULT_MAX_TURNS
 from .clean_splits import TASKS, check, fingerprint, jsonlines, read, write
 from .datasets import load_facts, load_questions, paths
 from .derived_cron import DERIVED, MIXED, _audit_retained, _combined_info
@@ -20,7 +20,7 @@ from .readout import readout
 from .reward import is_refusal, metrics, normalize, parse_answer
 from .rollout import E5, QWEN
 from .train_sft import require_sft_file, upgrade_protocol
-from .zero_leakage_audit import STAGE, audit, digest, save_json, verify_lock
+from .zero_leakage_audit import GRPO_PLAN, STAGE, audit, digest, save_json, verify_lock
 
 
 def _originals(root):
@@ -39,20 +39,27 @@ def _originals(root):
         yield row, receipt
 
 
-def _convert(graph, action, question, hint):
-    """Decide from the teacher's literal prediction and actual graph. No label access."""
+def _convert(graph, action, question, hint, previous_values=None):
+    """Use only the original prediction and actual graph, never the gold label."""
     from .symbolic_conversion import choose_readout
     tag, value = parse_action(action)
-    check(tag == "answer" and isinstance(value, str), "Expected an original text answer")
-    pred = parse_answer(value, graph)
-    if is_refusal(pred):
-        return action, None
+    check(tag == "answer", "Expected a terminal answer")
+    if isinstance(value, dict):
+        pred = readout(graph, value)
+        check(pred == previous_values, "Prior symbolic values changed during replay")
+        if value["op"] != "project" or "var" in value:
+            return action, pred
+    else:
+        check(previous_values is None, "Literal answer carrying symbolic values")
+        pred = parse_answer(value, graph)
     spec = choose_readout(graph, pred, question=question, hint=hint)
     if spec is None:
-        return action, None
+        return action, previous_values
+    if previous_values is not None and ("var" not in spec or readout(graph, spec) != pred):
+        return action, previous_values
     values = readout(graph, spec)
     check(metrics(values, pred)["exact_set_em"] == 1, "Non-equivalent readout")
-    if spec["op"] != "project":
+    if spec["op"] != "project" and not is_refusal(pred):
         check(list(map(normalize, values)) == list(map(normalize, pred)), "Changed answer order")
     prefix, marker, suffix = action.partition("<answer>")
     encoded = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
@@ -68,7 +75,7 @@ def refresh_row(row, receipt, qa, engine, tokenizer, proof=None):
     for action in actions[:-1]:
         env.step(action)
         check(not env.done and not env.error, f"Turn {env.turns} failed: {env.error}")
-    action, values = _convert(env.graph, actions[-1], qa.question, qa.hint)
+    action, values = _convert(env.graph, actions[-1], qa.question, qa.hint, receipt.get("readout_values"))
     env.step(action)
     check(env.done and not env.error and env.answer is not None, f"Bad terminal step: {env.error}")
     # A second fresh environment validates every observation, EM/F1, grounding and proof.
@@ -76,6 +83,8 @@ def refresh_row(row, receipt, qa, engine, tokenizer, proof=None):
     check(info.get("readout_values") == values and info["corrected"] == receipt["corrected"],
           "Replay values or graph correction history changed")
     if proof is not None:
+        check(env.readout_spec is not None and env.readout_spec["op"] == proof["operation"]
+              and values == ["No Answer"], "Refusal requires an equivalent symbolic operation")
         check(info["bound_events_sha256"] == receipt["bound_events_sha256"], "Refusal evidence changed")
     updated = dict(receipt, previous_messages_sha256=receipt["messages_sha256"],
                    messages_sha256=digest(env.messages), protocol=PROTOCOL)
@@ -139,7 +148,9 @@ def _collect(root, work):
             results[ident] = r
     for row, original in _originals(root):
         r = results.pop((row["dataset"], row["id"]))
-        check(all(r[k] == v for k, v in original.items() if k != "messages_sha256")
+        replaced = {"messages_sha256", "previous_messages_sha256", "protocol"}
+        check(all(r[k] == v for k, v in original.items() if k not in replaced)
+              and r["protocol"] == PROTOCOL
               and r["previous_messages_sha256"] == original["messages_sha256"]
               and r["messages_sha256"] == digest(r["messages"]), "Changed replay identity")
         yield r
@@ -164,6 +175,10 @@ def assemble(root, work, output):
             (dest / p).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(root / p, dest / p)
         shutil.copyfile(root / "zero_leakage_audit.json", dest / "zero_leakage_audit.json")
+        if (dest / GRPO_PLAN).is_file():
+            plan = read(dest / GRPO_PLAN)
+            plan["max_turns"] = DEFAULT_MAX_TURNS
+            save_json(dest / GRPO_PLAN, plan)
         for variant, system in STUDENT_PROMPTS.items():
             (dest / f"student.{variant}.txt").write_text(system + "\n", encoding="utf-8")
             for folder, records in (("strict", pure), (DERIVED, extra), (MIXED, retained)):
@@ -185,7 +200,7 @@ def assemble(root, work, output):
                                  source_sha256=old["files"][MIXED + "/sft.standard.jsonl"])
         save_json(dest / "retention.json", census)
         with (dest / "RETENTION.md").open("a", encoding="utf-8") as f:
-            print("\n## 离线重放与符号读出\n\n| 数据集 | 通过 | 符号读出 | 文本或拒答 |\n|---|---:|---:|---:|", file=f)
+            print("\n## 离线重放与符号读出\n\n| 数据集 | 通过 | 符号读出 | 文本读出 |\n|---|---:|---:|---:|", file=f)
             for name, s in stats.items():
                 print(f"| {name} | {s['rows']} | {s['symbolic']} | {s['literal']} |", file=f)
         report = audit(dest, final=True, include_derived=True)

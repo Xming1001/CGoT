@@ -160,6 +160,7 @@ class HandoffRoutes(unittest.TestCase):
             stub.chmod(0o700)
             env = dict(os.environ, PYTHON_BIN=str(stub), BILAYER_STAGE_DIR=str(stage),
                        BILAYER_E5=str(root), SFT_SOURCE="auto", PROMPT_VARIANT="standard")
+            env.pop("MAX_TURNS", None)
             for name in ("STEPS", "BATCH_SIZE", "GROUP_SIZE", "SAVE_EVERY", "FULL_POOL", "RESUME_FROM",
                          "ROLLOUT_BACKEND", "MICRO_BATCH_SIZE", "REF_BATCH_SIZE", "HF_BATCH_SIZE"):
                 env.pop("GRPO_" + name, None)
@@ -173,8 +174,11 @@ class HandoffRoutes(unittest.TestCase):
             for task in ("multitq", "cron", "all"):
                 args = call("sft", task)
                 self.assertEqual(args[args.index("--dataset") + 1], task)
+                self.assertEqual(args[args.index("--max_turns") + 1], "12")
             for mode, copies in (("check", 2), ("grpo", 1)):
                 args = call(mode, "cron")
+                self.assertEqual([args[i+1] for i, v in enumerate(args) if v == "--max_turns"],
+                                 ["12"] * (14 if mode == "check" else 1))
                 for opt, value in (("--steps", "500"), ("--batch-size", "16"),
                                    ("--group-size", "8"), ("--save-every", "100"),
                                    ("--rollout-backend", "auto"), ("--micro-batch-size", "4"),
@@ -197,14 +201,16 @@ class HandoffRoutes(unittest.TestCase):
             self.assertEqual(args[args.index("--resume-from") + 1], "step-100")
             for task in ("multitq", "cron", "icews"):
                 args = call("test", task)
+                self.assertEqual(args[args.index("--max_turns") + 1], "12")
                 self.assertEqual(args[args.index("--split") + 1], "test")
                 self.assertEqual(args[args.index("--domain") + 1], "ood" if task == "icews" else "in")
                 self.assertEqual("--dual-test" in args, task != "icews")
                 self.assertEqual(args[args.index("--eval-backend") + 1], "auto")
                 self.assertEqual(args[args.index("--eval-batch-size") + 1], "128")
-            env.update(EVAL_BACKEND="vllm", EVAL_BATCH_SIZE="64", EVAL_VLLM_MEMORY_FRACTION="0.7")
+            env.update(EVAL_BACKEND="vllm", EVAL_BATCH_SIZE="64", EVAL_VLLM_MEMORY_FRACTION="0.7", MAX_TURNS="10")
             for mode in ("dev", "test"):
                 args = call(mode, "cron")
+                self.assertEqual(args[args.index("--max_turns") + 1], "10")
                 for opt, value in (("--eval-backend", "vllm"), ("--eval-batch-size", "64"),
                                    ("--vllm-memory-fraction", "0.7")):
                     self.assertEqual(args[args.index(opt) + 1], value)

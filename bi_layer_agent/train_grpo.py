@@ -81,18 +81,24 @@ def _sequences(groups, passes):
         if len(episodes) != len(rewards):
             raise ValueError("Each trajectory requires one reward")
         advantages = group_advantages(rewards)
-        if any(advantages):
-            active.append((episodes, advantages))
-    sequences = []
-    for episodes, advantages in active:
+        if not any(advantages):
+            continue
+        trajectories = []
         for episode, advantage in zip(episodes, advantages, strict=True):
             if not episode.samples:
                 raise ValueError("Empty rollout in active GRPO group")
-            turns = [t for t in episode.samples if t.completion or not (
-                getattr(episode, "error", None) or getattr(getattr(episode, "stats", None), "soft_errors", 0))]
-            if not turns:
-                continue
-            weight = 1.0 / (len(active) * len(episodes) * len(turns) * passes)
+            # Repair attempts remain in later prompts, but have neither policy
+            # nor KL targets. Count only turns with loss in the per-turn mean.
+            turns = [t for t in episode.samples if not getattr(t, "soft_error", False)
+                     and (t.completion or not getattr(episode, "error", None))]
+            if turns:
+                trajectories.append((turns, advantage))
+        if trajectories:
+            active.append(trajectories)
+    sequences = []
+    for trajectories in active:
+        for turns, advantage in trajectories:
+            weight = 1.0 / (len(active) * len(trajectories) * len(turns) * passes)
             seq = None
             for turn in turns:
                 if not turn.prompt or not turn.completion:

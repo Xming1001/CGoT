@@ -7,7 +7,24 @@ from bi_layer_agent.hybrid_engine import HybridEngine
 from bi_layer_agent.rollout import (LocalPolicy, Turn, chat_ids, configure_tokenizer, encode_action,
                                     rollout, rollout_batch, turn_end)
 from tests.test_base_compatibility import header_tokenizer
-from tests.test_environment import FACTS, INIT, TRACE
+from tests.test_environment import FACTS, INIT, TRACE, policy
+
+
+class RepairTurnTests(unittest.TestCase):
+    def test_default_budget_fits_ten_actions_and_two_retries(self):
+        actions = ["bad", *TRACE[:2], "bad", TRACE[1], *TRACE[2:]]
+        engine = HybridEngine(FACTS)
+        env = rollout(engine, policy(actions), "Who?")
+        self.assertEqual((env.turns, env.max_turns, env.answer), (12, 12, "Churchill"))
+        self.assertEqual([i for i, t in enumerate(env.samples) if t.soft_error], [0, 3])
+        truncated = rollout(engine, policy(actions), "Who?", max_turns=10)
+        self.assertEqual(truncated.turns, 10)
+        self.assertIsNone(truncated.answer)
+
+    def test_terminal_error_is_not_a_repair(self):
+        env = rollout(None, policy(["bad"] * 3), "Who?")
+        self.assertTrue(env.error)
+        self.assertEqual([t.soft_error for t in env.samples], [True, True, False])
 
 
 def chatml_tokenizer():
@@ -39,6 +56,9 @@ class BatchRolloutTests(unittest.TestCase):
         self.assertEqual(policy.sizes, [2, 2, 1])
         self.assertEqual([first.answer, second.answer], ["A", "B"])
         self.assertEqual((first.stats.soft_errors, second.stats.soft_errors, second.stats.recovered), (0, 1, 1))
+        self.assertEqual([t.soft_error for t in first.samples], [False, False])
+        self.assertEqual([t.soft_error for t in second.samples], [True, False, False])
+        self.assertIn("bad", tok.decode(second.samples[1].prompt))
         self.assertNotIn("<error>", tok.decode(first.samples[1].prompt))
         self.assertIn("<error>", tok.decode(second.samples[1].prompt))
         self.assertEqual(second.messages[3]["role"], "user")

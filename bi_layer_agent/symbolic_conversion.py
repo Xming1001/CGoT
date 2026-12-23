@@ -10,7 +10,7 @@ import re
 from collections import Counter
 
 from .readout import readout
-from .reward import is_refusal, normalize
+from .reward import interval_refusal, is_refusal, normalize
 
 
 def _mentions(text, names):
@@ -56,9 +56,10 @@ def _interval_format(hint, target, original):
 
 def choose_readout(graph, predictions: list[str], *, question="", hint="") -> dict | None:
     """Return a verified action, or None to retain the teacher's literal answer."""
-    if graph is None or not predictions or is_refusal(predictions):
+    if graph is None or not predictions:
         return None
-    original = [normalize(p) for p in predictions]
+    refusal = is_refusal(predictions)
+    original = ["no answer"] if refusal else [normalize(p) for p in predictions]
     if not all(original) or original[0] in ("yes", "no", "true", "false", "longer", "shorter", "equals"):
         return None
     edges = {k: e for k, e in graph.edges.items() if e.status == "BOUND" and e.bindings}
@@ -84,6 +85,19 @@ def choose_readout(graph, predictions: list[str], *, question="", hint="") -> di
     mentioned = _mentions(expr, graph.edges)
     if any(k not in edges for k in mentioned):
         return None
+    time_edges = mentioned or list(edges)
+    intersection = re.search(r"\b(intersection|overlap|common interval)\b", target)
+    union = re.search(r"\b(union|combined interval)\b", target) or (
+        "interval" in target and " or " in target)
+    if refusal:
+        # Both operations can yield No Answer on the same bindings. Use only
+        # the named operation, and require a contradiction on all live events.
+        if bool(intersection) == bool(union) or set(time_edges) != set(edges):
+            return None
+        op = "intersection" if intersection else "union"
+        if not interval_refusal(graph, op, None):
+            return None
+        return verified(dict(op=op, edges=time_edges))
     columns = [(k, field, v) for k, e in edges.items()
                for field, v in (("s", e.subj), ("o", e.obj), ("r", e.relation_variable or e.rel))]
     variables = {v for _, _, v in columns if v.startswith("?")}
@@ -109,13 +123,18 @@ def choose_readout(graph, predictions: list[str], *, question="", hint="") -> di
     if "canonical name" in fmt or (target and target == original[0]):
         # A revision may have replaced the original variable with a concrete
         # entity. Require a unique, fully matching projection in the live graph.
-        matches = [spec for key, field, _ in columns if (not mentioned or key in mentioned)
-                   and (spec := verified(dict(op="project", edge_id=key, field=field)))]
-        return matches[0] if len(matches) == 1 else None
+        matches = [(key, field, v) for key, field, v in columns if (not mentioned or key in mentioned)
+                   and verified(dict(op="project", edge_id=key, field=field))]
+        if len(matches) != 1:
+            return None
+        key, field, value = matches[0]
+        if value.startswith("?"):
+            return (verified(dict(op="project", var=value)) or
+                    verified(dict(op="project", edge_id=key, var=value)))
+        return dict(op="project", edge_id=key, field=field)
 
     if not graph.timeline_enabled:
         return None
-    time_edges = mentioned or list(edges)
     interval_fmt = _interval_format(fmt, target, original[0])
     if re.search(r"\brank(?:ing)?\b", target):
         axis = _axis(target) or _axis(q)
@@ -123,10 +142,9 @@ def choose_readout(graph, predictions: list[str], *, question="", hint="") -> di
             return None
         return verified(dict(op="rank", edges=list(edges), by=axis, target=mentioned[0],
                              order=_direction(target) or _direction(fmt) or "asc"))
-    if re.search(r"\b(intersection|overlap|common interval)\b", target):
+    if intersection:
         return verified(dict(op="intersection", edges=time_edges, format=interval_fmt))
-    if (re.search(r"\b(union|combined interval)\b", target)
-            or ("interval" in target and " or " in target)):
+    if union:
         return verified(dict(op="union", edges=time_edges, format=interval_fmt))
     if re.search(r"\b(average|mean|total|sum)\b", target):
         reduce = "mean" if re.search(r"\b(average|mean)\b", target) else "sum"

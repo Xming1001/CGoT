@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .bi_layer_env import BiLayerEnv
+from .bi_layer_env import BiLayerEnv, DEFAULT_MAX_TURNS
 from .datasets import DATASETS, load_facts, load_questions, paths
 from .hybrid_engine import HybridEngine
 from .preflight import calibrate
@@ -104,6 +104,7 @@ class Turn:
     text: str
     prompt: list[int]
     completion: list[int]
+    soft_error: bool = False
 
 
 def chat_ids(tokenizer, messages, *, spell_tags=True):
@@ -279,7 +280,7 @@ def _next_prompt(env, tokenizer, fragments):
     return ids
 
 
-def rollout_batch(engine, policy, questions, *, hints=None, max_turns=10, timeline=True, dynamic=True,
+def rollout_batch(engine, policy, questions, *, hints=None, max_turns=DEFAULT_MAX_TURNS, timeline=True, dynamic=True,
                   system_prompt=SYSTEM_PROMPT, max_retries=2):
     """Advance one independent graph per trajectory and batch only unfinished conversations."""
     tokenizer = getattr(policy, "tokenizer", None)
@@ -305,17 +306,20 @@ def rollout_batch(engine, policy, questions, *, hints=None, max_turns=10, timeli
         for env, turn in zip(active, turns, strict=True):
             if isinstance(turn, str):
                 turn = Turn(turn, [], [])
-            env.samples.append(turn)
             if turn.prompt:
                 env.stats.context_tokens.append(len(turn.prompt))
-            env.step(turn.text)
+            *_, info = env.step(turn.text)
+            # Only the environment decides which action triggered a repair.
+            # Keep its sampled IDs so the next turn sees the exact history.
+            env.samples.append(Turn(turn.text, turn.prompt, turn.completion,
+                                    soft_error=info.get("soft_error", False)))
             if not env.done:
                 remaining.append(env)
         active = remaining
     return episodes
 
 
-def rollout(engine, policy, question, *, hint="", max_turns=10, timeline=True, dynamic=True,
+def rollout(engine, policy, question, *, hint="", max_turns=DEFAULT_MAX_TURNS, timeline=True, dynamic=True,
             system_prompt=SYSTEM_PROMPT, max_retries=2):
     return rollout_batch(engine, policy, [question], hints=[hint], max_turns=max_turns,
                          timeline=timeline, dynamic=dynamic, system_prompt=system_prompt,
@@ -340,7 +344,7 @@ def common_args(parser, *, training=False):
                         help="E5 index and online query device. Auto prefers CUDA when available.")
     parser.add_argument("--lexical-only", action="store_true",
                         help="Explicit offline mode without dense grounding")
-    parser.add_argument("--max-turns", "--max_turns", type=int, default=10)
+    parser.add_argument("--max-turns", "--max_turns", type=int, default=DEFAULT_MAX_TURNS)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=1.0 if training else 0.0)
     parser.add_argument("--output", type=Path, required=True)

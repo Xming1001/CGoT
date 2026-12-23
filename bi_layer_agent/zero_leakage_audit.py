@@ -14,6 +14,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
+from .bi_layer_env import DEFAULT_MAX_TURNS
 from .clean_splits import (DATA, FIELDS, OUT, TASKS, absent, bucket, check, conflicts, fingerprint,
                            jsonlines, key, label, public, read, uid, write)
 from .datasets import RUNS
@@ -207,7 +208,7 @@ def expand_grpo(source, root):
     write(root / "strict/cron.rl_s2.jsonl", rows)
     mt_hard = prior["counts"]["multitq.rl_s1.jsonl"]["rows"]
     mt_all = prior["counts"]["multitq.rl_s2.jsonl"]["rows"]
-    plan = {"curriculum": "reverse", "seed": 42, "max_turns": 10,
+    plan = {"curriculum": "reverse", "seed": 42, "max_turns": DEFAULT_MAX_TURNS,
             "datasets": {"multitq": reverse_plan(mt_hard, mt_all - mt_hard),
                          "cron": reverse_plan(len(hard), len(rows) - len(hard))},
             "cron_selection": {"physical_rows": len(table), "excluded_rows": excluded,
@@ -258,7 +259,7 @@ def audit(root=STAGE, final=False, *, persist=True, include_derived=False):
     plan = read(root / GRPO_PLAN) if (root / GRPO_PLAN).is_file() else None
     if plan is not None:
         check(plan["curriculum"] == "reverse" and set(plan["datasets"]) == set(TASKS)
-              and plan["seed"] == 42 and plan["max_turns"] == 10, "Invalid expanded GRPO plan")
+              and plan["seed"] == 42 and plan["max_turns"] in (10, DEFAULT_MAX_TURNS), "Invalid expanded GRPO plan")
     texts, ids = ({s: set() for s in ("sft", "grpo", "val", "test", "dev600")} for _ in range(2))
     manifest = {}
     dev = list(jsonlines(root / "dev600.jsonl"))

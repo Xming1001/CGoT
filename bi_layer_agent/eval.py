@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from statistics import mean
 
+from .bi_layer_env import DEFAULT_MAX_TURNS
 from .datasets import RUNS, official_test_ids, paths, rows
 from .reward import is_refusal, metrics, parse_answer, score
 from .prompts import STUDENT_PROMPTS
@@ -109,7 +110,7 @@ def load_test_manifest(dataset):
     return manifest
 
 
-def evaluate_one(engine, policy, qa, *, ablation="full", max_turns=10, variant="standard"):
+def evaluate_one(engine, policy, qa, *, ablation="full", max_turns=DEFAULT_MAX_TURNS, variant="standard"):
     episode = rollout(engine, policy, qa.question, hint=qa.hint, max_turns=max_turns,
                       timeline=ablation != "no-timeline", dynamic=ablation != "no-evolution",
                       system_prompt=STUDENT_PROMPTS[variant])
@@ -135,7 +136,7 @@ def _evaluate_episode(qa, episode):
     }, episode
 
 
-def evaluate_batches(engine, policy, questions, *, batch_size, ablation="full", max_turns=10,
+def evaluate_batches(engine, policy, questions, *, batch_size, ablation="full", max_turns=DEFAULT_MAX_TURNS,
                      variant="standard"):
     """Stream ordered predictions. Only the question and its public format hint enter the policy."""
     if batch_size < 1:

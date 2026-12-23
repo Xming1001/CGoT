@@ -43,6 +43,7 @@ else
     grpo_args+=(--steps "$GRPO_STEPS")
 fi
 device="${DEVICE:-cuda:0}"
+max_turns="${MAX_TURNS:-12}"
 case "$variant" in standard|compact) ;; *) echo 'Choose standard or compact' >&2; exit 2;; esac
 if [[ -e SHA256SUMS ]]; then sha256sum --quiet --check SHA256SUMS; fi
 if [[ ! -f "$root/zero_leakage_audit.json" || ! -f "$BILAYER_E5/config.json" ]]; then
@@ -76,13 +77,13 @@ if [[ "$mode" == check ]]; then
         for prompt in standard compact; do
             for selection in all multitq cron; do
                 "$python_bin" -B -m bi_layer_agent.train_sft --data "$root/$track/sft.$prompt.jsonl" \
-                    --dataset "$selection" --output "$out" --check-data
+                    --dataset "$selection" --output "$out" --check-data --max_turns "$max_turns"
             done
         done
     done
     for task in cron multitq; do
         "$python_bin" -B -m bi_layer_agent.train_grpo --dataset "$task" --data-root "$root" \
-            --output "$out" --check-data --max_turns 10 --device "$device" \
+            --output "$out" --check-data --max_turns "$max_turns" --device "$device" \
             --retriever-device "${BILAYER_RETRIEVER_DEVICE:-$device}" "${grpo_args[@]}"
     done
     "$python_bin" -B - "$model" "$default_source" <<'PY'
@@ -172,7 +173,7 @@ with torch.cuda.device(sys.argv[1]):
         raise RuntimeError("BF16 GEMM check failed")
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda)
 PY
-common=(--model "$model" --bf16 --max_turns 10 --device "$device")
+common=(--model "$model" --bf16 --max_turns "$max_turns" --device "$device")
 graph=(--dataset "$dataset" --data-root "$root" --e5 "$BILAYER_E5" --retriever-device "${BILAYER_RETRIEVER_DEVICE:-$device}")
 evaluation=(--eval-backend "${EVAL_BACKEND:-auto}" --eval-batch-size "${EVAL_BATCH_SIZE:-128}"
     --eval-hf-batch-size "${EVAL_HF_BATCH_SIZE:-8}" --vllm-memory-fraction "${EVAL_VLLM_MEMORY_FRACTION:-0.8}"

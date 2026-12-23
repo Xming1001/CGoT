@@ -24,5 +24,5 @@ teacher_budget() {
         exit 2
     }
     teacher_args+=(--api-call-limit "$calls" --api-token-limit "$tokens" --workers "${BILAYER_WORKERS:-5}")
-    teacher_args+=(--max-tokens 2048 --turn-retries 2 --max-turns 10 --retriever-device "$device")
+    teacher_args+=(--max-tokens 2048 --turn-retries 2 --max-turns "${MAX_TURNS:-12}" --retriever-device "$device")
 }

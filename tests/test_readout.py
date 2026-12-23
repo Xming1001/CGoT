@@ -37,6 +37,22 @@ class StructuralReadout(unittest.TestCase):
             readout(g, {"op": "endpoint", "field": "ts", "edge_id": "e"})
         self.assertEqual(g, before)
 
+    def test_projection_follows_variable_after_reversing_edge(self):
+        graph = BiLayerEvidenceGraph.from_init("Who?", {
+            "target": "?x", "edges": [{"id": "e", "s": "A", "r": "R", "o": "?x"}]})
+        graph.evidence_cache = {"e": {"g1": [TemporalFact(1, "B", "R", "A", parse_span("2000"))]}}
+        graph.evidence_directions = {"e": {"g1": "in"}}
+        graph = graph.evolve([{"op": "bind_group", "edge_id": "e", "group_id": "g1"}])
+        self.assertEqual(graph.edges["e"].subj, "?x")
+        op = dict(op="project", edge_id="e", var="?x")
+        for field in ("s", "o"):
+            self.assertEqual(readout(graph, dict(op, field=field)), ["B"])
+        self.assertEqual(readout(graph, dict(op="project", edge_id="e", field="o")), ["A"])
+        with self.assertRaises(ValueError):
+            readout(graph, dict(op, var="?unknown", field="s"))
+        with self.assertRaises(ValueError):
+            readout(graph, dict(op, field="bogus"))
+
     def test_join_variable_across_different_endpoint_roles(self):
         g = events([("2000",)], [("2001",)])
         left, right = g.edges.values()
@@ -105,13 +121,27 @@ class TimelineReadout(unittest.TestCase):
         op = {"op": "intersection", "edges": ["e1", "e2"]}
         self.assertEqual(readout(g, op), ["(2000-01-05, 2000-01-05)"])
         self.assertEqual(readout(g, dict(op, format="number")), ["0"])
-        with self.assertRaisesRegex(ValueError, "Disconnected"):
-            readout(g, dict(op, op="union"))
+        self.assertEqual(readout(g, dict(op, op="union")), ["No Answer"])
+        self.assertEqual(readout(g, dict(op, op="union", components=False)), ["No Answer"])
         self.assertEqual(readout(g, dict(op, op="union", components=True)),
                          ["(2000-01-01, 2000-01-06)", "(2000-01-09, 2000-01-10)"])
         g.edges["e2"].bindings[0].spans = [parse_span("2000-01-07")]
-        with self.assertRaisesRegex(ValueError, "Empty"):
-            readout(g, op)
+        self.assertEqual(readout(g, op), ["No Answer"])
+
+    def test_empty_topology_does_not_hide_invalid_readouts(self):
+        g = events([("2001-01-01",)], [("2001-02-02",)])
+        for operation in ("intersection", "union"):
+            op = dict(op=operation, edges=["e1", "e2"])
+            self.assertEqual(readout(g, op), ["No Answer"])
+            for spec in (dict(op, format="bogus"), dict(op, edges=["e1", "e1"]),
+                         dict(op, components="false"), dict(op, edges=["e1", "unknown"])):
+                with self.subTest(spec=spec), self.assertRaises(ValueError):
+                    readout(g, spec)
+        with self.assertRaises(ValueError):
+            readout(g, dict(op="intersection", edge_id="e1"))
+        g.edges["e2"].status = "EMPTY"
+        with self.assertRaises(ValueError):
+            readout(g, dict(op="union", edges=["e1", "e2"]))
 
     def test_target_rank_ties_and_sorted_projection(self):
         g = events([("2000-02-01", "2000-03-01")], [("2000-01-01", "2000-01-02")],

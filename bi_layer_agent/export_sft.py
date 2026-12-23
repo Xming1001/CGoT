@@ -12,11 +12,11 @@ import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .bi_layer_env import BiLayerEnv
+from .bi_layer_env import BiLayerEnv, DEFAULT_MAX_TURNS
 from .clean_splits import TASKS, absent, bucket, check, fingerprint, jsonlines, key, read, uid, write
 from .datasets import answer_list, format_key, load_facts, load_questions, paths
 from .hybrid_engine import HybridEngine
-from .prompts import LEGACY_PROMPTS, STUDENT_PROMPTS, SYSTEM_PROMPT, has_think, parse_action
+from .prompts import LEGACY_PROMPTS, READOUT_V1_PROMPTS, STUDENT_PROMPTS, SYSTEM_PROMPT, has_think, parse_action
 from .readout import readout
 from .reward import metrics, normalize, parse_answer
 from .rollout import E5
@@ -34,7 +34,7 @@ def strict_rows(root, name):
 
 def prompt_family(variant, text):
     """Resolve the exact source template before reconstructing any replay digest."""
-    for family in (LEGACY_PROMPTS, STUDENT_PROMPTS):
+    for family in (LEGACY_PROMPTS, READOUT_V1_PROMPTS, STUDENT_PROMPTS):
         if variant in family and family[variant] == text:
             return family
     raise ValueError("Unexpected student prompt")
@@ -47,7 +47,7 @@ def prompt_file_family(path, variant):
 
 
 def check_messages(messages, prompt, question):
-    check(len(messages) % 2 == 1 and 9 <= len(messages) <= 21, "Invalid dialogue length")
+    check(len(messages) % 2 == 1 and 9 <= len(messages) <= 2 * DEFAULT_MAX_TURNS + 1, "Invalid dialogue length")
     check(messages[0]["role"] == "system" and messages[0]["content"] == prompt, "Teacher prompt leaked")
     check(messages[1]["content"] == question, "The question or format hint changed")
     last = None
@@ -73,7 +73,7 @@ def check_messages(messages, prompt, question):
 
 def replay_candidate(engine, tokenizer, qa, row, proof=None):
     from .sft_data_gen import _replay, inspect_episode
-    episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10, max_retries=0)
+    episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=DEFAULT_MAX_TURNS, max_retries=0)
     episode.reset(qa.question, qa.hint)
     check_messages(row["messages"], SYSTEM_PROMPT, episode.messages[1]["content"])
     steps = []
@@ -172,7 +172,7 @@ def inspect_first16(root, engine, tokenizer, questions):
         row = original[item["log_line"] - 1]
         qa = questions[row["id"]]
         check(row["id"] == item["id"] and row["sample"] == item["sample"], "Wrong historic attempt")
-        episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=10, max_retries=0)
+        episode = BiLayerEnv(engine, tokenizer=tokenizer, max_turns=DEFAULT_MAX_TURNS, max_retries=0)
         episode.reset(qa.question, qa.hint)
         for m in row["messages"][2::2]:
             episode.step(m["content"])
@@ -476,7 +476,7 @@ def audit_dialogue(sample, receipt, src, variant, inputs):
     gold = answer_list(src)
     if isinstance(value, dict):
         pred = receipt.get("readout_values")
-        check(templates is STUDENT_PROMPTS and isinstance(pred, list) and pred
+        check(templates is not LEGACY_PROMPTS and isinstance(pred, list) and pred
               and all(isinstance(x, str) and x.strip() for x in pred) and len(set(pred)) == len(pred),
               "Missing or invalid replayed readout values")
     else:

@@ -1,6 +1,6 @@
 {
   "artifact": "summary_only",
-  "snapshot": "with_no_answer_1756_graph_readout",
+  "snapshot": "with_no_answer_1756_graph_readout_v2",
   "usable_as_training_lock": false,
   "status": "passed",
   "scope": "final",
@@ -147,8 +147,8 @@
     ]
   },
   "release_sha256": {
-    "sft/with_no_answer/sft.standard.jsonl": "17edb59a00e1a948307cf9a5f559bd390d611fca0b23a25eb2ea4d0c12817144",
-    "sft/with_no_answer/sft.compact.jsonl": "5ce02db17c381c3cabbe219b287f92be9a3e8757612cc9d0d73797cd14b2801c"
+    "sft/with_no_answer/sft.standard.jsonl": "8315bdbe2c20873063cf8fb1b39b7d6dd25fd036e09e850fe5d158528e9d0e85",
+    "sft/with_no_answer/sft.compact.jsonl": "57410639c37eae2f13f406aa9ce4aeb8a94eebf0963832630e25d40beca828ef"
   },
   "grpo_schedule": {
     "cron": {
@@ -196,7 +196,8 @@
         "2/medium/union": 13,
         "2/complex/union": 4
       },
-      "official_questions": 7960
+      "official_questions": 7960,
+      "max_turns": 12
     },
     "multitq": {
       "steps": 500,
@@ -220,11 +221,12 @@
       "refusal_batch_gaps": {},
       "refusal_buckets": {},
       "positive_interval_buckets": {},
-      "official_questions": 8000
+      "official_questions": 8000,
+      "max_turns": 12
     }
   },
   "refresh": {
-    "protocol": "graph-readout-v1",
+    "protocol": "graph-readout-v2",
     "by_dataset": {
       "multitq": {
         "rows": 805,
@@ -239,17 +241,17 @@
       },
       "cron": {
         "rows": 951,
-        "symbolic": 813,
+        "symbolic": 884,
         "by_op": {
           "project": 116,
           "rank": 125,
           "duration": 250,
           "sum_duration": 71,
           "endpoint": 207,
-          "union": 35,
-          "intersection": 9
+          "union": 71,
+          "intersection": 44
         },
-        "literal": 138,
+        "literal": 67,
         "actions": 5368
       }
     },
@@ -261,9 +263,17 @@
     "states": 4922,
     "changed_states": 3239,
     "evidence": 3448,
-    "symbolic": 1555,
     "rows_with_changed_states": 1756,
-    "refusals": 71
+    "symbolic": 1626,
+    "refusals": 71,
+    "refusal_by_op": {
+      "union": 36,
+      "intersection": 35
+    },
+    "project_by_selector": {
+      "field": 5,
+      "var": 450
+    }
   },
   "full_pool_limits": {
     "multitq": {

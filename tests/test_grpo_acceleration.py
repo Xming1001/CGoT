@@ -43,7 +43,8 @@ def per_turn_loss(actor, ref, groups, beta=0.02, temperature=1.0):
         if not any(adv):
             continue
         for trace, a in zip(episodes, adv, strict=True):
-            for t in trace.samples:
+            valid = [t for t in trace.samples if not t.soft_error]
+            for t in valid:
                 with torch.no_grad():
                     old = grpo._log_probs(actor.eval(), t, temperature)
                     frozen = grpo._log_probs(ref, t, temperature)
@@ -51,7 +52,7 @@ def per_turn_loss(actor, ref, groups, beta=0.02, temperature=1.0):
                 pg = algo.compute_policy_loss(old, logp, torch.full_like(logp, a),
                                               torch.ones_like(logp), 0.2)[0]
                 kl = algo.kl_penalty(logp, frozen, "low_var_kl").mean()
-                loss = (pg + beta * kl) / (active * len(episodes) * len(trace.samples))
+                loss = (pg + beta * kl) / (active * len(episodes) * len(valid))
                 loss.backward()
                 value += loss.item()
     torch.nn.utils.clip_grad_norm_(actor.parameters(), 1., error_if_nonfinite=True)
@@ -60,6 +61,43 @@ def per_turn_loss(actor, ref, groups, beta=0.02, temperature=1.0):
 
 @unittest.skipUnless(find_spec("torch") and find_spec("transformers"), "Requires CPU PyTorch")
 class MergedLossTests(unittest.TestCase):
+    def test_soft_errors_are_context_only_for_both_advantage_signs(self):
+        import torch
+        traces = [episode(i, [2, 3, 1]) for i in range(2)]
+        for trace in traces:
+            trace.samples[1].soft_error = True
+        groups = [(traces, [1., 0.])]
+        rows, active = grpo._sequences(groups, 1)
+        self.assertEqual((len(rows), active), (2, 1))
+        for row, trace in zip(rows, traces, strict=True):
+            self.assertEqual(row.ids, trace.samples[-1].prompt + trace.samples[-1].completion)
+            self.assertEqual(row.actions, [(3, 5), (16, 17)])
+            self.assertEqual(row.turn_weight, .25)
+        _, _, _, pos, _, adv, weights = grpo._action_tensors(rows, "cpu")
+        self.assertEqual(pos.tolist(), [2, 3, 15] * 2)
+        self.assertTrue((adv[:3] > 0).all() and (adv[3:] < 0).all())
+        self.assertAlmostEqual(float(weights.sum()), 1.)
+
+        # Check the policy and reference terms against per-turn gradients
+        # with only the first and last actions supervised.
+        model, ref = networks()
+        baseline = deepcopy(model)
+        expected = per_turn_loss(baseline, ref, groups, beta=.05)
+        result = grpo.update_batch(model, Mock(), groups, reference=ref, beta=.05)
+        self.assertAlmostEqual(result["loss"], expected, places=6)
+        for a, b in zip(baseline.parameters(), model.parameters(), strict=True):
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-4, atol=2e-6)
+
+    def test_fully_masked_or_empty_actions_skip_update(self):
+        trace = episode(1, [2, 0])
+        trace.samples[0].soft_error = True
+        trace.error = "No remaining generation context"
+        groups = [([trace, trace], [1., 0.])]
+        self.assertEqual(grpo._sequences(groups, 1), ([], 0))
+        optimizer = Mock()
+        self.assertFalse(grpo.update_batch(Mock(), optimizer, groups)["updated"])
+        optimizer.step.assert_not_called()
+
     def test_action_ranges_merge_exact_prefixes_and_split_retokenized_history(self):
         trace = episode(2, [2, 3, 1])
         other = deepcopy(trace)

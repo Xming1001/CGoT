@@ -423,6 +423,7 @@ def build(root):
 def _audit_retained(root, *, persist=False):
     """Recheck the student examples without needing a teacher ledger on the target."""
     from .export_sft import CALIBRATION, STUDENT_PROMPTS, audit_dialogue
+    from .prompts import PROTOCOL, parse_action
 
     folder = root / DERIVED
     records, proofs, origin = verify_selection(root)
@@ -467,6 +468,12 @@ def _audit_retained(root, *, persist=False):
         for sample, receipt in zip(jsonlines(path), receipts, strict=True):
             src = source[receipt["id"]]
             pred = audit_dialogue(sample, receipt, src, variant, inputs)
+            if receipt.get("protocol") == PROTOCOL:
+                _, spec = parse_action(sample["messages"][-1]["content"])
+                proof = evidence[receipt["id"]]
+                check(isinstance(spec, dict) and spec["op"] == proof["operation"]
+                      and len(set(spec.get("edges", []))) == len(proof["events"]),
+                      "Symbolic refusal does not match its audited operation and event count")
             check(
                 len(pred) == 1 and pred[0].strip().casefold() == "no answer", "Unexpected refusal label"
             )

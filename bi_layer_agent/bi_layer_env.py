@@ -11,6 +11,7 @@ from .prompts import ProtocolError, SYSTEM_PROMPT, feedback, has_think, parse_ac
 from .readout import readout
 from .schema import NEG_INF, POS_INF
 
+DEFAULT_MAX_TURNS = 12
 REPAIR_PENALTY = 0.03
 
 
@@ -67,7 +68,7 @@ def render_state(graph, tokenizer=None):
 
 
 class BiLayerEnv:
-    def __init__(self, engine, *, tokenizer=None, max_turns=10, timeline=True, dynamic=True,
+    def __init__(self, engine, *, tokenizer=None, max_turns=DEFAULT_MAX_TURNS, timeline=True, dynamic=True,
                  max_retries=2):
         if type(max_retries) is not int or not 0 <= max_retries <= 2:
             raise ValueError("Each episode permits at most two repairs")
@@ -178,7 +179,8 @@ class BiLayerEnv:
                 safe = escape(detail, quote=False).encode("utf-8", "replace")[:156].decode("utf-8", "ignore")
                 observation = f"<error>{safe} {required[:64]}</error>"
                 self.messages.append({"role": "user", "content": observation})
-                return observation, -REPAIR_PENALTY, False, False, {"retry": self.stats.soft_errors}
+                return observation, -REPAIR_PENALTY, False, False, {
+                    "retry": self.stats.soft_errors, "soft_error": True}
             self.error = self.last_error
             self.done = True
             return "", -0.2, True, False, {"error": self.error}

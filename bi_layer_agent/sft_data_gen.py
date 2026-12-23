@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .prompts import count_tokens, has_think
-from .bi_layer_env import BiLayerEnv
+from .bi_layer_env import BiLayerEnv, DEFAULT_MAX_TURNS
 from .datasets import rows
 from .reward import metrics, parse_answer, score
 from .rollout import QWEN, LocalPolicy, common_args, inputs, load_model
@@ -45,8 +45,9 @@ TEACHER_INSTRUCTIONS = (
     "For every subsequent message, emit only the next single action. Avoid commentary or interim messages. "
     "Bind every required edge before answering. Prefer a graph readout inside answer to "
     "project complete bound values or perform temporal arithmetic, even for folded observations. "
-    "Choose its fields and format from the visible question and evidence. If the evidence "
-    "proves the requested answer does not exist, give the literal No Answer. "
+    "Prefer project by var, including after reversing an edge. For intersection and union, "
+    "submit the corresponding operation on all requested events even if they are disjoint. "
+    "Use literal No Answer for other proven empty results. "
     "The examples below use fictional facts. Q and Obs abbreviate incoming messages. "
     "Never emit Q or Obs. The content in each summary is public evidence only."
 )
@@ -506,7 +507,7 @@ def training_item(row):
     return item
 
 
-def collect(engine, teacher, questions, *, target=2000, attempts=5000, max_turns=10, seed=42,
+def collect(engine, teacher, questions, *, target=2000, attempts=5000, max_turns=DEFAULT_MAX_TURNS, seed=42,
             journal=None, target_tokenizer=None, hard_samples=3, easy_samples=2, turn_retries=2,
             dry_run=False, workers=1, eligible=None, preserve_order=False, resume_draws=None):
     """Independent clean rollouts. Workers share the read-only KG and request ledger."""

@@ -24,29 +24,47 @@ Bind the pending edge using returned IDs only. Other operations are bind_cands (
 Give the requested answer format using bound entities or time computations. Give No Answer only with observed empty or disjoint evidence."""
 # The original student files and replay receipts are immutable.
 LEGACY_PROMPTS = {"standard": _ORIGINAL, "compact": _SHORT}
-PROTOCOL = "graph-readout-v1"
-_GUIDE = """
+PROTOCOL = "graph-readout-v2"
+
+
+def _guide(*, v1=False):
+    # Keep previous prompts byte-exact for the audit of older packages.
+    if v1:
+        projection = """<answer>{"op":"project","edge_id":"e1","field":"o"}</answer>
+Use s, r or o for subject, relation or object. A shared variable takes the intersection of its bound values."""
+        interval = "union. A union must be connected unless components=true."
+        refusal = "Give"
+    else:
+        projection = """<answer>{"op":"project","edge_id":"e1","var":"?x"}</answer>
+Prefer the target variable after any direction change. Specify edge_id to restrict its scope. Across edges a shared variable takes the intersection of its bound values. Use field s, r or o only for a concrete column without a variable. If both are present, var takes precedence."""
+        interval = """<answer>{"op":"union","edges":["e1","e2"]}</answer>. Use the requested operation on all relevant edges even when the result is empty. An empty intersection or disconnected union returns No Answer. Set components=true only for a union requesting all separate segments."""
+        refusal = "For other operations give"
+    return """
 Use probe on one edge with one or two known endpoints. Use slice with a valid group_id or a canonical edge. An <error> observation leaves the graph and handles unchanged. Correct the action within the turn budget. At most two corrections per episode.
 For BEFORE or AFTER with an explicit offset_days or offset_years you can set target_endpoint and ref_endpoint independently to ts or te. Defaults are te vs ts for BEFORE and ts vs te for AFTER. MEETS means a shared endpoint with zero elapsed days.
 Choose the final operation yourself. Prefer a JSON object inside <answer> to read the full bound graph, including folded results. Examples:
 <answer>{"op":"project","var":"?x"}</answer>
-<answer>{"op":"project","edge_id":"e1","field":"o"}</answer>
-Use s, r or o for subject, relation or object. A shared variable takes the intersection of its bound values.
+""" + projection + """
 Time operations take edge_id or edges. Select only the occurrences needed before binding.
 <answer>{"op":"endpoint","edge_id":"e1","field":"ts"}</answer> uses raw ts or te. Optional format year or month.
 <answer>{"op":"duration","edge_id":"e1","format":"days"}</answer>
 <answer>{"op":"sum_duration","edges":["e1","e2"],"reduce":"sum","format":"ymd"}</answer> also supports mean and optional merge=true.
-<answer>{"op":"intersection","edges":["e1","e2"],"format":"pair"}</answer> or union. A union must be connected unless components=true.
+<answer>{"op":"intersection","edges":["e1","e2"],"format":"pair"}</answer> or """ + interval + """
 Formats: pair (start, end), range start and end, difference end - start, number elapsed days, days with unit, ymd in 365-day years and 30-day months.
 <answer>{"op":"rank","edges":["e1","e2","e3"],"by":"te","target":"e1"}</answer> gives a one-based rank. Use by ts, te or duration and order asc or desc. For sorted output replace target with field s, r, o or edge_id and optionally k.
-Literal text answers remain valid. Give <answer>No Answer</answer> only for established empty or contradictory evidence. Never invent an error or other observation."""
-SYSTEM_PROMPT = (_ORIGINAL.replace("probe_pair|probe_entity|slice_timeline", "probe|slice")
+Literal text answers remain valid. """ + refusal + """ <answer>No Answer</answer> only for established empty or contradictory evidence. Never invent an error or other observation."""
+
+
+_STANDARD = (_ORIGINAL.replace("probe_pair|probe_entity|slice_timeline", "probe|slice")
                  .replace("ONLY the final canonical answer", "one graph readout or canonical answer")
                  .replace("<canonical entity name(s), timestamp/interval, duration, rank, or No Answer>",
-                          "<readout JSON object, literal answer, or No Answer>") + "\n" + _GUIDE)
-COMPACT_PROMPT = (_SHORT.replace("probe_entity", "probe").replace(
+                          "<readout JSON object, literal answer, or No Answer>") + "\n")
+_COMPACT = (_SHORT.replace("probe_entity", "probe").replace(
     "Use probe_pair for two known endpoints or slice_timeline for an identified group.",
-    "Use probe or slice.") + "\n" + _GUIDE)
+    "Use probe or slice.") + "\n")
+READOUT_V1_PROMPTS = {"standard": _STANDARD + _guide(v1=True), "compact": _COMPACT + _guide(v1=True)}
+SYSTEM_PROMPT = _STANDARD + _guide()
+COMPACT_PROMPT = _COMPACT + _guide()
 STUDENT_PROMPTS = {"standard": SYSTEM_PROMPT, "compact": COMPACT_PROMPT}
 MODES = {"probe": "probe", "slice": "slice", "probe_entity": "probe", "probe_pair": "probe",
          "slice_timeline": "slice"}

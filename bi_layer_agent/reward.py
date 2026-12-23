@@ -14,11 +14,29 @@ from .schema import NEG_INF, POS_INF, TimeSpan, format_day
 
 UNGROUNDED_GATE = 0.1
 FALSE_REFUSAL_PENALTY = 0.10
+SUCCESSFUL_REPAIR_PENALTY = 0.02
+
+# Compare only complete interval pairs. A single date, entity or raw KG label
+# must never be rewritten just because it contains a boundary value.
+_OPEN_START = "0001-01-01t00:00:00.000000"
+_OPEN_END = "9999-12-31t23:59:59.999999"
+_DATE = r"[+-]?\d{4,}-\d\d-\d\d"
+_PAIR = re.compile(
+    rf"\(\s*(beginning of time|{re.escape(_OPEN_START)}|{_DATE})\s*,\s*"
+    rf"(end of time|{re.escape(_OPEN_END)}|{_DATE})\s*\)"
+)
 
 
 def normalize(value):
     value = unicodedata.normalize("NFKC", str(value)).casefold().replace("_", " ")
     value = " ".join(value.split())
+    if value.startswith("(") and (pair := _PAIR.fullmatch(value)):
+        start, end = pair.groups()
+        if start == _OPEN_START:
+            start = "beginning of time"
+        if end == _OPEN_END:
+            end = "end of time"
+        return f"({start}, {end})"
     if re.fullmatch(r"\d+(st|nd|rd|th)", value):
         return value[:-2]
     return value
@@ -73,9 +91,6 @@ def _values(span):
     values = {start, end, span.raw_ts, span.raw_te, f"{start} and {end}", f"{start} to {end}",
               f"{end} - {start}", f"({start}, {end})", str(span),
               f"[{start}, {end}]", f"{start} .. {end}"}
-    first = "0001-01-01T00:00:00.000000" if span.ts == NEG_INF else start
-    last = "9999-12-31T23:59:59.999999" if span.te == POS_INF else end
-    values.add(f"({first}, {last})")
     for endpoint in (span.ts, span.te):
         if endpoint not in (NEG_INF, POS_INF):
             day = format_day(endpoint)
@@ -253,10 +268,20 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
         # Replay the selected projection on the final graph, independent of
         # gold answers, question wording, and the truncated observation.
         try:
-            return (predictions == readout(graph, readout_spec)
-                    and not any(_answer_key(p) == "no answer" for p in predictions))
+            if predictions != readout(graph, readout_spec):
+                return False
         except ValueError:
             return False
+        if not any(_answer_key(p) == "no answer" for p in predictions):
+            return True
+        # A refusal needs the requested operation and all its events. A
+        # disconnected subset or an entity named "No Answer" is insufficient.
+        op = readout_spec["op"]
+        live_ids = {k for k, edge in graph.edges.items() if edge.status != "PRUNED"}
+        return (is_refusal(predictions) and op in ("intersection", "union")
+                and (kind is None or kind == op)
+                and set(readout_spec.get("edges", ())) == live_ids
+                and interval_refusal(graph, op, level))
     live = [e for e in graph.edges.values() if e.status != "PRUNED"]
     values = set(map(_answer_key, predictions))
     if "no answer" in values:
@@ -334,8 +359,8 @@ def score(env, answers, *, kind=None, level=None, required_events=()):
             gate = UNGROUNDED_GATE
     stats = env.stats
     penalty = 0.05 * stats.repeats
-    if not (outcome == 1.0 and gate == 1.0):
-        penalty += REPAIR_PENALTY * stats.soft_errors
+    repair_cost = SUCCESSFUL_REPAIR_PENALTY if outcome == 1.0 and gate == 1.0 else REPAIR_PENALTY
+    penalty += repair_cost * stats.soft_errors
     if false_refusal:
         penalty += FALSE_REFUSAL_PENALTY
         progress = fmt = 0.0
