@@ -58,20 +58,40 @@ class RecoverableGraph(unittest.TestCase):
                 env.step(turn)
             self.assertEqual(env.stats.soft_errors, len(retries))
             self.assertEqual(env.stats.recovered, int(bool(retries)))
-            result = score(env, self.names)
-            self.assertEqual((result.outcome, result.gate), (1., 1.))
-            self.assertAlmostEqual(result.penalty, 0.02 * len(retries))
-            self.assertAlmostEqual(result.total, 1.15 - 0.02 * len(retries))
-            partial = score(env, self.names[:-1])
-            self.assertLess(partial.outcome, 1.)
-            self.assertAlmostEqual(partial.penalty, len(retries) * REPAIR_PENALTY)
+            for profile, cost in (("v4", 0.), ("v5", 0.02)):
+                with self.subTest(profile=profile, retries=len(retries)):
+                    result = score(env, self.names, reward_profile=profile)
+                    self.assertEqual((result.outcome, result.gate), (1., 1.))
+                    self.assertAlmostEqual(result.penalty, cost * len(retries))
+                    self.assertAlmostEqual(result.total, 1.15 - cost * len(retries))
+                    partial = score(env, self.names[:-1], reward_profile=profile)
+                    self.assertLess(partial.outcome, 1.)
+                    self.assertAlmostEqual(partial.penalty, len(retries) * 0.03)
+            self.assertEqual(score(env, self.names), score(env, self.names, reward_profile="v5"))
 
         env.reset(self.qa.question)
         for turn in [init(), retrieve(mode="probe"), invalid, BIND, action("answer", "fabricated")]:
             env.step(turn)
-        ungrounded = score(env, ["fabricated"])
-        self.assertEqual((ungrounded.outcome, ungrounded.gate), (1., 0.1))
-        self.assertAlmostEqual(ungrounded.penalty, REPAIR_PENALTY)
+        for profile in ("v4", "v5"):
+            ungrounded = score(env, ["fabricated"], reward_profile=profile)
+            self.assertEqual((ungrounded.outcome, ungrounded.gate), (1., 0.1))
+            self.assertAlmostEqual(ungrounded.penalty, 0.03)
+
+    def test_reward_profiles_share_single_answer_em_and_multi_answer_set_f1(self):
+        env = BiLayerEnv(self.engine)
+        env.reset(self.qa.question)
+        for turn in [init(), retrieve(mode="probe"), BIND, action("answer", self.names[:2])]:
+            env.step(turn)
+        self.assertEqual(parse_answer(env.answer), self.names[:2])
+        for profile in ("v4", "v5"):
+            with self.subTest(profile=profile):
+                single = score(env, self.names[:1], reward_profile=profile)
+                multiple = score(env, self.names[:3], reward_profile=profile)
+                self.assertEqual((single.gate, multiple.gate), (1., 1.))
+                self.assertEqual(single.outcome, 0.)
+                self.assertAlmostEqual(multiple.outcome, 4 / 5)
+        with self.assertRaises(ValueError):
+            score(env, self.names, reward_profile="unknown")
 
     def test_false_refusal_forfeits_format_and_progress(self):
         env = BiLayerEnv(self.engine)
@@ -180,9 +200,13 @@ class RecoverableGraph(unittest.TestCase):
                     self.assertEqual(score(env, ["No Answer"], kind=wrong, level="medium").gate, 0.1)
                     self.assertEqual(score(env, ["nonempty"], kind=op, level="medium").total, -0.1)
                 events = ("A|r|B|2000-02-28|2000-03-01", "C|r|D|2001-01-01|2001-01-02")
-                for required, expected in ((events, 1.), (("unrelated",), .1)):
-                    r = score(env, ["No Answer"], kind=op, level="medium", required_events=required)
-                    self.assertEqual(r.gate, expected)
+                for profile in ("v4", "v5"):
+                    verified_gate = 0.1 if profile == "v4" and isinstance(answer, dict) else 1.
+                    for required, expected in ((events, verified_gate), (("unrelated",), .1)):
+                        with self.subTest(profile=profile, answer=answer, evidence=required):
+                            r = score(env, ["No Answer"], kind=op, level="medium",
+                                      required_events=required, reward_profile=profile)
+                            self.assertEqual((r.outcome, r.gate), (1., expected))
 
     def test_icews_open_pairs_match_only_at_their_respective_boundaries(self):
         lo, hi = "0001-01-01T00:00:00.000000", "9999-12-31T23:59:59.999999"
@@ -215,6 +239,10 @@ class RecoverableGraph(unittest.TestCase):
         self.assertEqual(env.graph.edges["e2"].bindings[0].spans[0].raw_te, "end of time")
         self.assertTrue(row["grounded_correct"])
         self.assertEqual(row["exact_set_em"], 1.)
+        for profile, expected in (("v4", 0.), ("v5", 1.)):
+            result = score(env, qa.answers, kind=qa.kind, level=qa.level, reward_profile=profile)
+            self.assertEqual((result.outcome, result.gate), (expected, 1.))
+        self.assertEqual(metrics(row["predictions"], qa.answers)["exact_set_em"], 1.)
 
     def test_false_refusals_have_an_answerable_denominator(self):
         rows = []

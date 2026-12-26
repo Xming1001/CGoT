@@ -19,7 +19,13 @@ dataset="${3:-}"
 case "$mode" in
     check|sft) dataset="${dataset:-all}" ;;
     grpo|dev|test) dataset="${dataset:-cron}" ;;
-    *) echo 'Use check, sft, grpo, dev or test' >&2; exit 2 ;;
+    grpo-pair)
+        if [[ -n "${GRPO_RESUME_FROM:-}" || -z "${4:-}" ]]; then
+            echo 'Use grpo-pair SFT DATASET NEW_OUTPUT for fresh runs. Resume each profile with grpo.' >&2
+            exit 2
+        fi
+        ;;
+    *) echo 'Use check, sft, grpo, grpo-pair, dev or test' >&2; exit 2 ;;
 esac
 case "$mode/$dataset" in
     */multitq|*/cron|sft/all|check/all|test/icews) ;;
@@ -82,9 +88,21 @@ if [[ "$mode" == check ]]; then
         done
     done
     for task in cron multitq; do
-        "$python_bin" -B -m bi_layer_agent.train_grpo --dataset "$task" --data-root "$root" \
-            --output "$out" --check-data --max_turns "$max_turns" --device "$device" \
-            --retriever-device "${BILAYER_RETRIEVER_DEVICE:-$device}" "${grpo_args[@]}"
+        plans=()
+        for profile in v4 v5; do
+            plan=$("$python_bin" -B -m bi_layer_agent.train_grpo --dataset "$task" --data-root "$root" \
+                --output "$out" --check-data --reward-profile "$profile" --max_turns "$max_turns" --device "$device" \
+                --retriever-device "${BILAYER_RETRIEVER_DEVICE:-$device}" "${grpo_args[@]}")
+            printf '%s\n' "$plan"
+            plans+=("${plan##*$'\n'}")
+        done
+        "$python_bin" -B - "$task" "${plans[@]}" <<'PY'
+import json, sys
+v4, v5 = map(json.loads, sys.argv[2:])
+if (v4.pop("reward_profile") != "v4" or v5.pop("reward_profile") != "v5"
+        or v4["dataset"] != sys.argv[1] or not v4["schedule_sha256"] or v4 != v5):
+    raise ValueError("Mismatched v4/v5 GRPO schedules or configuration")
+PY
     done
     "$python_bin" -B - "$model" "$default_source" <<'PY'
 import json, sys
@@ -160,11 +178,20 @@ PY
     exit 0
 fi
 test -n "$model" || { echo 'Supply a base or full checkpoint path as the second argument' >&2; exit 2; }
-"$python_bin" -B - "$device" "$mode" "$dataset" "$model" <<'PY'
+"$python_bin" -B - "$device" "$mode" "$dataset" "$model" "$out" <<'PY'
 import sys, torch
+from pathlib import Path
 from bi_layer_agent.rollout import check_checkpoint_dataset
 if sys.argv[2] != "sft":
-    check_checkpoint_dataset(sys.argv[4], "cron" if sys.argv[3] == "icews" else sys.argv[3])
+    info = check_checkpoint_dataset(sys.argv[4], "cron" if sys.argv[3] == "icews" else sys.argv[3])
+    if sys.argv[2] == "grpo-pair":
+        if (info.get("sft_dataset") != sys.argv[3] or info.get("training") != "full"
+                or "stage" in info or "reward_profile" in info):
+            raise ValueError("grpo-pair requires the matching dataset's full SFT checkpoint")
+        for profile in ("v4", "v5"):
+            target = Path(sys.argv[5]) / profile
+            if target.exists() and any(target.iterdir()):
+                raise ValueError(f"Choose an empty comparison directory. Found existing output in {target}")
 with torch.cuda.device(sys.argv[1]):
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("Native BF16 GPU required")
@@ -184,10 +211,17 @@ sft)
         --dataset "$dataset" --data "$sft_data" --epochs "${SFT_EPOCHS:-1}" --lr "${SFT_LR:-2e-5}" \
         --gradient_accumulation_steps "${SFT_ACCUM:-8}" --output "$out"
     ;;
-grpo)
+grpo|grpo-pair)
     if [[ -n "${GRPO_RESUME_FROM:-}" ]]; then grpo_args+=(--resume-from "$GRPO_RESUME_FROM"); fi
-    "$python_bin" -B -m bi_layer_agent.train_grpo "${common[@]}" "${graph[@]}" --finetune full \
-        --stage both "${grpo_args[@]}" --lr "${GRPO_LR:-2e-6}" --output "$out"
+    profiles=("${GRPO_REWARD_PROFILE:-v5}")
+    if [[ "$mode" == grpo-pair ]]; then profiles=(v4 v5); fi
+    for profile in "${profiles[@]}"; do
+        target="$out"
+        if [[ "$mode" == grpo-pair ]]; then target="$out/$profile"; fi
+        # Separate processes start both actors and KL references from the same SFT.
+        "$python_bin" -B -m bi_layer_agent.train_grpo "${common[@]}" "${graph[@]}" --finetune full \
+            --stage both "${grpo_args[@]}" --lr "${GRPO_LR:-2e-6}" --reward-profile "$profile" --output "$target"
+    done
     ;;
 dev)
     "$python_bin" -B -m bi_layer_agent.eval "${common[@]}" "${graph[@]}" "${evaluation[@]}" --split dev --domain in --output "$out"

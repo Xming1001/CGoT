@@ -15,6 +15,7 @@ from .schema import NEG_INF, POS_INF, TimeSpan, format_day
 UNGROUNDED_GATE = 0.1
 FALSE_REFUSAL_PENALTY = 0.10
 SUCCESSFUL_REPAIR_PENALTY = 0.02
+REWARD_PROFILES = ("v4", "v5")
 
 # Compare only complete interval pairs. A single date, entity or raw KG label
 # must never be rewritten just because it contains a boundary value.
@@ -27,9 +28,16 @@ _PAIR = re.compile(
 )
 
 
-def normalize(value):
+def _normalize_v4(value):
     value = unicodedata.normalize("NFKC", str(value)).casefold().replace("_", " ")
     value = " ".join(value.split())
+    if re.fullmatch(r"\d+(st|nd|rd|th)", value):
+        return value[:-2]
+    return value
+
+
+def normalize(value):
+    value = _normalize_v4(value)
     if value.startswith("(") and (pair := _PAIR.fullmatch(value)):
         start, end = pair.groups()
         if start == _OPEN_START:
@@ -37,12 +45,10 @@ def normalize(value):
         if end == _OPEN_END:
             end = "end of time"
         return f"({start}, {end})"
-    if re.fullmatch(r"\d+(st|nd|rd|th)", value):
-        return value[:-2]
     return value
 
 
-def parse_answer(text, graph=None):
+def parse_answer(text, graph=None, *, norm=normalize):
     if not text or not text.strip():
         return []
     text = text.strip()
@@ -60,15 +66,15 @@ def parse_answer(text, graph=None):
     if re.fullmatch(r"[\d,]+ days?", text):
         return [text]
     if "," in text and not text.startswith(("(", "[")) and not re.search(r"\d+ years?,", text):
-        if graph and any(normalize(text) in (normalize(b.subj), normalize(b.obj))
+        if graph and any(norm(text) in (norm(b.subj), norm(b.obj))
                          for e in graph.edges.values() for b in e.bindings):
             return [text]
         return [x.strip() for x in text.split(",") if x.strip()]
     return [text]
 
 
-def _answer_key(value):
-    text = normalize(value)
+def _answer_key(value, norm=normalize):
+    text = norm(value)
     return "no answer" if text == "null" else text
 
 
@@ -76,21 +82,27 @@ def is_refusal(values):
     return len(values) == 1 and _answer_key(values[0]) == "no answer"
 
 
-def metrics(predictions, answers):
-    pred = [_answer_key(p) for p in predictions]
-    p, g = set(pred), set(map(_answer_key, answers))
+def metrics(predictions, answers, *, norm=normalize):
+    pred = [_answer_key(p, norm) for p in predictions]
+    p, g = set(pred), {_answer_key(a, norm) for a in answers}
     hits = float(bool(pred) and pred[0] in g)
     exact = float(bool(g) and p == g)
     f1 = 2 * len(p & g) / max(1, len(p) + len(g))
     return {"hits_at_1": hits, "exact_set_em": exact, "f1": f1}
 
 
-def _values(span):
+def _values(span, norm):
     start = "beginning of time" if span.ts == NEG_INF else span.raw_ts
     end = "end of time" if span.te == POS_INF else span.raw_te
     values = {start, end, span.raw_ts, span.raw_te, f"{start} and {end}", f"{start} to {end}",
               f"{end} - {start}", f"({start}, {end})", str(span),
               f"[{start}, {end}]", f"{start} .. {end}"}
+    if norm is _normalize_v4:
+        # v4 accepted timestamp witnesses but did not equate the two surface
+        # forms in its answer metric.
+        first = "0001-01-01T00:00:00.000000" if span.ts == NEG_INF else start
+        last = "9999-12-31T23:59:59.999999" if span.te == POS_INF else end
+        values.add(f"({first}, {last})")
     for endpoint in (span.ts, span.te):
         if endpoint not in (NEG_INF, POS_INF):
             day = format_day(endpoint)
@@ -102,15 +114,15 @@ def _values(span):
     return values
 
 
-def _edge_order(graph, edges):
+def _edge_order(graph, edges, norm):
     """Recover the named event order from bound triples, never from event labels."""
-    question = normalize(graph.question)
+    question = norm(graph.question)
 
     def position(edge):
         offsets = []
         for b in edge.bindings:
             for text in (f"{b.subj} {b.rel} {b.obj}", b.subj, b.obj):
-                pos = question.find(normalize(text))
+                pos = question.find(norm(text))
                 if pos >= 0:
                     offsets.append(pos)
                     break
@@ -119,12 +131,12 @@ def _edge_order(graph, edges):
     return sorted(edges, key=position)
 
 
-def _semantic_operation(graph, kind):
+def _semantic_operation(graph, kind, norm):
     """Post-answer verifier only. Never construct or modify a policy action."""
     if kind:
         return kind
-    expr = normalize(graph.target_expr)
-    q = normalize(graph.question)
+    expr = norm(graph.target_expr)
+    q = norm(graph.question)
     if "rank" in expr or "rank" in q:
         if "duration" in expr or "duration" in q:
             return "duration_compare"
@@ -142,7 +154,7 @@ def _semantic_operation(graph, kind):
     return None
 
 
-def _component_witness(operation, span_lists, value):
+def _component_witness(operation, span_lists, value, norm):
     """One possible occurrence per named event. Never fill gaps in a disconnected union."""
     from .bi_layer_graph import _union
     # The verifier is existential over independently bound event occurrences.
@@ -159,7 +171,7 @@ def _component_witness(operation, span_lists, value):
             interval = TimeSpan(left.ts, right.te, left.raw_ts, right.raw_te)
         else:
             continue
-        if value in {normalize(x) for x in _values(interval)}:
+        if value in {norm(x) for x in _values(interval, norm)}:
             return True
     return False
 
@@ -260,10 +272,11 @@ def interval_refusal(graph, operation, level):
     return all(len(_union(spans)) > 1 for spans in product(*(set(b.spans) for b in facts)))
 
 
-def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
+def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None, reward_profile="v5"):
     """Require a witness using bound KG facts, never an answer label or hidden event list."""
     if graph is None or not predictions:
         return False
+    norm = _normalize_v4 if reward_profile == "v4" else normalize
     if readout_spec is not None:
         # Replay the selected projection on the final graph, independent of
         # gold answers, question wording, and the truncated observation.
@@ -272,8 +285,10 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
                 return False
         except ValueError:
             return False
-        if not any(_answer_key(p) == "no answer" for p in predictions):
+        if not any(_answer_key(p, norm) == "no answer" for p in predictions):
             return True
+        if reward_profile == "v4":
+            return False
         # A refusal needs the requested operation and all its events. A
         # disconnected subset or an entity named "No Answer" is insufficient.
         op = readout_spec["op"]
@@ -283,7 +298,7 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
                 and set(readout_spec.get("edges", ())) == live_ids
                 and interval_refusal(graph, op, level))
     live = [e for e in graph.edges.values() if e.status != "PRUNED"]
-    values = set(map(_answer_key, predictions))
+    values = {_answer_key(p, norm) for p in predictions}
     if "no answer" in values:
         if len(predictions) != 1:
             return False
@@ -297,7 +312,7 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
             for c in graph.constraints.values())
     if len(values) == 1 and values <= {"yes", "true", "no", "false"}:
         return graph.timeline_enabled and _boolean_witness(graph, live, next(iter(values)))
-    operation = _semantic_operation(graph, kind)
+    operation = _semantic_operation(graph, kind, norm)
     if operation in ("sum", "average", "duration_compare", "rank_start_time", "rank_end_time",
                      "union", "intersection", "duration", "unknown_rank"):
         required = {"medium": 2, "complex": 3}.get(level)
@@ -307,13 +322,13 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
                 (required and len(live) != required) or operation == "unknown_rank"
                 or any(e.status != "BOUND" for e in live)):
             return False
-        ordered = _edge_order(graph, live)
+        ordered = _edge_order(graph, live, norm)
         spans = [{s for b in e.bindings for s in b.spans} for e in ordered]
         if not all(spans):
             return False
         value = next(iter(values))
         if operation in ("union", "intersection", "duration"):
-            return _component_witness(operation, spans, value)
+            return _component_witness(operation, spans, value, norm)
         return _arithmetic_witness(operation, spans, value)
     evidence = set()
     for e in live:
@@ -322,13 +337,13 @@ def grounded(predictions, graph, *, kind=None, level=None, readout_spec=None):
         for b in e.bindings:
             evidence.update([b.subj, b.obj, b.rel])
             for span in b.spans:
-                evidence.update(_values(span))
+                evidence.update(_values(span, norm))
     if graph.timeline_enabled:
         for c in graph.constraints.values():
             if c.ctype == "OVERLAP" and all(graph.edges[k].status == "BOUND" for k in c.group_edges):
                 for span in graph.compute_group_overlap(c.group_edges).spans:
-                    evidence.update(_values(span))
-    return values <= set(map(normalize, evidence))
+                    evidence.update(_values(span, norm))
+    return values <= set(map(norm, evidence))
 
 
 @dataclass(frozen=True)
@@ -341,15 +356,23 @@ class Reward:
     penalty: float
 
 
-def score(env, answers, *, kind=None, level=None, required_events=()):
+def score(env, answers, *, kind=None, level=None, required_events=(), reward_profile="v5"):
+    """Compare the a150aec and 7df5c46 rewards on the same environment.
+
+    Only GRPO selects a profile. Replay, SFT acceptance and evaluation stay on v5.
+    """
+    if reward_profile not in REWARD_PROFILES:
+        raise ValueError(f"Unknown reward profile: {reward_profile}")
     if env.error or env.graph is None:
         return Reward(-0.2, 0, UNGROUNDED_GATE, -0.2, 0, 0)
-    predictions = parse_answer(env.answer, env.graph)
+    norm = _normalize_v4 if reward_profile == "v4" else normalize
+    predictions = parse_answer(env.answer, env.graph, norm=norm)
     false_refusal = is_refusal(predictions) and not is_refusal(answers)
-    values = metrics(predictions, answers)
-    outcome = values["f1" if len(set(map(normalize, answers))) > 1 else "exact_set_em"]
+    values = metrics(predictions, answers, norm=norm)
+    outcome = values["f1" if len(set(map(norm, answers))) > 1 else "exact_set_em"]
     gate = 1.0 if grounded(predictions, env.graph, kind=kind, level=level,
-                           readout_spec=getattr(env, "readout_spec", None)) else UNGROUNDED_GATE
+                           readout_spec=getattr(env, "readout_spec", None),
+                           reward_profile=reward_profile) else UNGROUNDED_GATE
     if required_events and gate == 1.0:
         # A contradiction on unrelated events cannot justify a refusal.
         bound = tuple(sorted("|".join((b.subj, b.rel, b.obj, s.raw_ts, s.raw_te))
@@ -359,7 +382,9 @@ def score(env, answers, *, kind=None, level=None, required_events=()):
             gate = UNGROUNDED_GATE
     stats = env.stats
     penalty = 0.05 * stats.repeats
-    repair_cost = SUCCESSFUL_REPAIR_PENALTY if outcome == 1.0 and gate == 1.0 else REPAIR_PENALTY
+    repair_cost = REPAIR_PENALTY
+    if outcome == 1.0 and gate == 1.0:
+        repair_cost = 0.0 if reward_profile == "v4" else SUCCESSFUL_REPAIR_PENALTY
     penalty += repair_cost * stats.soft_errors
     if false_refusal:
         penalty += FALSE_REFUSAL_PENALTY

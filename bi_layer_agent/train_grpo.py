@@ -19,8 +19,8 @@ from .datasets import BASE, load_questions, load_facts, paths
 from .hybrid_engine import HybridEngine
 from .prompts import PROTOCOL, STUDENT_PROMPTS
 from .train_sft import build_optimizer
-from .zero_leakage_audit import GRPO_PLAN, STAGE, verify_lock
-from .reward import is_refusal, parse_answer, score
+from .zero_leakage_audit import GRPO_PLAN, STAGE, digest, verify_lock
+from .reward import REWARD_PROFILES, is_refusal, parse_answer, score
 from .rollout import LocalPolicy, check_checkpoint_dataset, common_args, load_model, rollout_batch, prompt_variant
 from .vllm_policy import VllmPolicy, select_backend, vllm_api
 
@@ -464,7 +464,14 @@ def schedule(root, dataset, steps, seed, curriculum="reverse", stage="both", hin
     return result
 
 
-def stage1_ids(checkpoint, dataset):
+def _check_reward(record, expected):
+    """Unversioned training runs cannot be safely assigned to either arm."""
+    actual = record.get("reward_profile")
+    if actual != expected:
+        raise ValueError(f"GRPO reward_profile mismatch: expected {expected}, got {actual}")
+
+
+def stage1_ids(checkpoint, dataset, reward_profile=None):
     """Recover every previous question, including groups with no update."""
     path = Path(checkpoint)
     trace = path / "training.jsonl"
@@ -475,11 +482,15 @@ def stage1_ids(checkpoint, dataset):
         return set()
     if info.get("dataset") != dataset or info.get("stage") not in ("1", "both"):
         raise ValueError("Expected a matching stage 1 checkpoint for continuation")
+    if reward_profile is None:
+        reward_profile = info.get("reward_profile")
+    _check_reward(info, reward_profile)
     used = set()
     batches = 0
     with trace.open(encoding="utf-8") as stream:
         for batches, line in enumerate(stream, 1):
             row = json.loads(line)
+            _check_reward(row, reward_profile)
             raw = row["question_ids"] if "question_ids" in row else [row["question_id"]]
             if not isinstance(raw, list) or not raw or any(qid is None for qid in raw):
                 raise ValueError("Missing stage 1 question IDs")
@@ -519,6 +530,7 @@ def schedule_summary(args, curriculum):
     elif refusals:
         raise ValueError("Unexpected supplement in official-only schedule")
     return {"dataset": args.dataset, "steps": args.steps, "batch_size": args.batch_size,
+            "schedule_sha256": digest([[phase, qa.qid, qa.question] for phase, qa in curriculum]),
             "refusals": sum(refusals.values()), "refusals_by_stage": dict(refusals),
             "refusal_distinct_events": len(event_uses), "refusal_event_uses": sum(event_uses.values()),
             "max_refusal_event_uses": max(event_uses.values(), default=0),
@@ -561,10 +573,12 @@ def save_checkpoint(model, tokenizer, output, metadata, *, intermediate=False):
 def previous_batches(checkpoint, metadata, curriculum):
     """Validate a weight checkpoint against the exact prefix of the current schedule."""
     info = check_checkpoint_dataset(checkpoint, metadata["dataset"])
+    _check_reward(info, metadata["reward_profile"])
     if (info.get("rl_source", "official") != metadata.get("rl_source", "official")
             or info.get("refusal_hash") != metadata.get("refusal_hash")):
         raise ValueError("The GRPO refusal selection changed across the checkpoint")
     for field in ("dataset", "training", "prompt_variant", "stage", "curriculum", "seed",
+                  "schedule_sha256", "sft_sha256",
                   "planned_steps", "batch_size", "group_size", "max_turns"):
         if info.get(field) != metadata[field]:
             raise ValueError(f"Checkpoint does not match this run: {field}")
@@ -574,6 +588,7 @@ def previous_batches(checkpoint, metadata, curriculum):
         raise ValueError("Expected a completed intermediate checkpoint with a matching log")
     size = metadata["batch_size"]
     for i, row in enumerate(history):
+        _check_reward(row, metadata["reward_profile"])
         batch = curriculum[i * size:(i + 1) * size]
         if (row["step"] != i + 1 or row["stage"] != batch[0][0]
                 or row["question_ids"] != [qa.qid for _, qa in batch]):
@@ -609,7 +624,7 @@ def train_batches(args, curriculum, model, tokenizer, optimizer, engine, policy,
                 rewards = []
                 for ep in episodes:
                     outcome = score(ep, qa.answers, kind=qa.kind, level=qa.level,
-                                    required_events=qa.required_events)
+                                    required_events=qa.required_events, reward_profile=metadata["reward_profile"])
                     rewards.append(outcome.total)
                     if is_refusal(parse_answer(getattr(ep, "answer", None), getattr(ep, "graph", None))):
                         if is_refusal(qa.answers):
@@ -626,6 +641,7 @@ def train_batches(args, curriculum, model, tokenizer, optimizer, engine, policy,
             updated = perf_counter()
             updates += int(update["updated"])
             row = {"step": step, "stage": stage, "curriculum": args.curriculum,
+                   "dataset": args.dataset, "reward_profile": metadata["reward_profile"],
                    "batch_size": args.batch_size, "group_size": args.group_size,
                    "rollout_backend": args.rollout_backend,
                    "rollout_seconds": sampled - started, "update_seconds": updated - sampled,
@@ -672,6 +688,8 @@ def main():
     parser.add_argument("--resume-from", type=Path,
                         help="Continue full weights from step-N with a fresh optimizer and the original SFT reference")
     parser.add_argument("--stage", choices=("both", "1", "2"), default="both")
+    parser.add_argument("--reward-profile", choices=REWARD_PROFILES, default="v5",
+                        help="GRPO reward only: v4 (a150aec) or v5 (7df5c46, default)")
     parser.add_argument("--curriculum", choices=("reverse", "uniform"), default="reverse")
     parser.add_argument("--data-root", "--data_root", type=Path, default=STAGE)
     parser.add_argument("--rl-source", choices=("auto", "official", "with_no_answer"), default="auto",
@@ -701,7 +719,13 @@ def main():
         vllm_api()
     if args.retriever_device == "auto" and args.device != "balanced":
         args.retriever_device = args.device
-    origin = {} if args.check_data else check_checkpoint_dataset(args.adapter or args.model, args.dataset)
+    origin = check_checkpoint_dataset(args.adapter or args.model, args.dataset)
+    if "stage" in origin or "reward_profile" in origin:
+        _check_reward(origin, args.reward_profile)
+    if args.reference_model and full and args.kl:
+        reference_info = check_checkpoint_dataset(args.reference_model, args.dataset)
+        if "stage" in reference_info or "reward_profile" in reference_info:
+            _check_reward(reference_info, args.reward_profile)
     if args.steps is None:
         args.steps = default_steps(args.data_root, args.dataset, args.curriculum, args.stage,
                                    batch_size=args.batch_size, full_pool=args.full_pool)
@@ -717,7 +741,8 @@ def main():
         parser.error("Invalid GRPO hyperparameters")
     calibration = args.calibration or Path(__file__).with_name("preflight.json")
     hints = json.loads(calibration.read_text())[args.dataset]["hints"]
-    used = stage1_ids(args.adapter or args.model, args.dataset) if args.stage == "2" else set()
+    used = (stage1_ids(args.adapter or args.model, args.dataset, args.reward_profile)
+            if args.stage == "2" else set())
     folder = args.refusal_dir or args.data_root / "rl_refusal"
     if args.dataset != "cron":
         args.rl_source = "official"
@@ -731,13 +756,14 @@ def main():
                           args.stage, hints, exclude=used, batch_size=args.batch_size,
                           refusal_dir=folder if enabled else None)
     summary = schedule_summary(args, curriculum)
-    runtime = {k: getattr(args, k) for k in ("rollout_backend", "hf_batch_size", "micro_batch_size",
+    runtime = {k: getattr(args, k) for k in ("reward_profile", "rollout_backend", "hf_batch_size", "micro_batch_size",
                "ref_batch_size", "vllm_memory_fraction", "vllm_max_model_len", "retriever_device")}
     runtime.update(rl_source=args.rl_source, refusal_hash=fingerprint(folder / "audit.json") if enabled else None)
     summary.update(runtime)
     variant = prompt_variant(args.model, args.prompt_variant, args.adapter)
     metadata = {**runtime, "training": args.finetune, "prompt_variant": variant, "protocol": PROTOCOL,
                 "dataset": args.dataset, "sft_dataset": origin.get("sft_dataset"),
+                "sft_sha256": origin.get("sft_sha256"), "schedule_sha256": summary["schedule_sha256"],
                 "stage": args.stage, "planned_steps": args.steps, "curriculum": args.curriculum,
                 "planned_refusals": summary["refusals"], "refusals_by_stage": summary["refusals_by_stage"],
                 "refusal_distinct_events": summary["refusal_distinct_events"],

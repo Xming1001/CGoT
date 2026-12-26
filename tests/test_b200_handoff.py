@@ -162,7 +162,7 @@ class HandoffRoutes(unittest.TestCase):
                        BILAYER_E5=str(root), SFT_SOURCE="auto", PROMPT_VARIANT="standard")
             env.pop("MAX_TURNS", None)
             for name in ("STEPS", "BATCH_SIZE", "GROUP_SIZE", "SAVE_EVERY", "FULL_POOL", "RESUME_FROM",
-                         "ROLLOUT_BACKEND", "MICRO_BATCH_SIZE", "REF_BATCH_SIZE", "HF_BATCH_SIZE"):
+                         "REWARD_PROFILE", "ROLLOUT_BACKEND", "MICRO_BATCH_SIZE", "REF_BATCH_SIZE", "HF_BATCH_SIZE"):
                 env.pop("GRPO_" + name, None)
 
             def call(mode, task, ok=True):
@@ -171,19 +171,36 @@ class HandoffRoutes(unittest.TestCase):
                 self.assertEqual(res.returncode, 0 if ok else 2, res.stderr)
                 return res.stdout.splitlines()
 
+            def options(args, option):
+                return [args[i+1] for i, v in enumerate(args) if v == option]
+
             for task in ("multitq", "cron", "all"):
                 args = call("sft", task)
-                self.assertEqual(args[args.index("--dataset") + 1], task)
-                self.assertEqual(args[args.index("--max_turns") + 1], "12")
-            for mode, copies in (("check", 2), ("grpo", 1)):
+                self.assertEqual(options(args, "--dataset"), [task])
+                self.assertEqual(options(args, "--max_turns"), ["12"])
+                self.assertNotIn("--reward-profile", args)
+            for mode, copies in (("check", 4), ("grpo", 1)):
                 args = call(mode, "cron")
-                self.assertEqual([args[i+1] for i, v in enumerate(args) if v == "--max_turns"],
-                                 ["12"] * (14 if mode == "check" else 1))
+                self.assertEqual(options(args, "--reward-profile"), ["v4", "v5"] * 2 if mode == "check" else ["v5"])
+                if mode == "check":
+                    self.assertEqual(args.count("bi_layer_agent.train_sft"), 12)
+                    self.assertEqual(options(args, "--dataset")[-4:], ["cron", "cron", "multitq", "multitq"])
+                self.assertEqual(options(args, "--max_turns"), ["12"] * (16 if mode == "check" else 1))
                 for opt, value in (("--steps", "500"), ("--batch-size", "16"),
                                    ("--group-size", "8"), ("--save-every", "100"),
                                    ("--rollout-backend", "auto"), ("--micro-batch-size", "4"),
                                    ("--ref-batch-size", "8"), ("--hf-batch-size", "8")):
-                    self.assertEqual([args[i+1] for i, v in enumerate(args) if v == opt], [value] * copies)
+                    self.assertEqual(options(args, opt), [value] * copies)
+            for task in ("cron", "multitq"):
+                args = call("grpo-pair", task)
+                self.assertEqual(args.count("bi_layer_agent.train_grpo"), 2)
+                self.assertEqual(options(args, "--model"), ["base", "base"])
+                self.assertEqual(options(args, "--dataset"), [task, task])
+                self.assertEqual(options(args, "--reward-profile"), ["v4", "v5"])
+                self.assertEqual(options(args, "--output"), ["out/v4", "out/v5"])
+            env["GRPO_REWARD_PROFILE"] = "v4"
+            self.assertEqual(options(call("grpo", "multitq"), "--reward-profile"), ["v4"])
+            env.pop("GRPO_REWARD_PROFILE")
             env.update(GRPO_STEPS="20", GRPO_BATCH_SIZE="2", GRPO_GROUP_SIZE="6", GRPO_SAVE_EVERY="0",
                        GRPO_ROLLOUT_BACKEND="hf", GRPO_MICRO_BATCH_SIZE="2", GRPO_REF_BATCH_SIZE="3",
                        BILAYER_RETRIEVER_DEVICE="cpu")
@@ -195,6 +212,7 @@ class HandoffRoutes(unittest.TestCase):
                                    ("--ref-batch-size", "3"), ("--retriever-device", "cpu")):
                     self.assertEqual(args[args.index(opt) + 1], value)
             env.update(GRPO_FULL_POOL="1", GRPO_RESUME_FROM="step-100")
+            call("grpo-pair", "cron", ok=False)
             args = call("grpo", "cron")
             self.assertIn("--full-pool", args)
             self.assertNotIn("--steps", args)
@@ -214,9 +232,10 @@ class HandoffRoutes(unittest.TestCase):
                 for opt, value in (("--eval-backend", "vllm"), ("--eval-batch-size", "64"),
                                    ("--vllm-memory-fraction", "0.7")):
                     self.assertEqual(args[args.index(opt) + 1], value)
-            for mode in ("sft", "grpo", "dev"):
+            env.pop("GRPO_RESUME_FROM")
+            for mode in ("sft", "grpo", "grpo-pair", "dev"):
                 call(mode, "icews", ok=False)
-            for mode in ("grpo", "dev", "test"):
+            for mode in ("grpo", "grpo-pair", "dev", "test"):
                 call(mode, "all", ok=False)
 
     def test_checkpoint_compatibility(self):
@@ -294,6 +313,13 @@ class GrpoBatches(unittest.TestCase):
         self.pools(6560, 1440)
         output = self.root / "unused"
         report = self.cli(output, "--check-data")
+        v4 = self.cli(output, "--check-data", "--reward-profile", "v4")
+        self.assertEqual((report["dataset"], report["reward_profile"]), ("cron", "v5"))
+        self.assertEqual((v4["dataset"], v4["reward_profile"]), ("cron", "v4"))
+        self.assertRegex(report["schedule_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(report["schedule_sha256"], v4["schedule_sha256"])
+        changed = self.cli(output, "--check-data", "--seed", "43")
+        self.assertNotEqual(report["schedule_sha256"], changed["schedule_sha256"])
         self.assertFalse(output.exists())
         self.assertEqual([report[k] for k in ("steps", "batch_size", "group_size", "save_every")],
                          [500, 16, 8, 100])
@@ -427,6 +453,8 @@ class GrpoBatches(unittest.TestCase):
         save_json(self.base / "bilayer.json", {"dataset": "cron", "stage": "1"})
         write(trace, [{"question_id": "0"}, {"question_id": "1"}])
         self.assertEqual(train_grpo.stage1_ids(self.base, "cron"), {"0", "1"})
+        with self.assertRaisesRegex(ValueError, "reward_profile"):
+            train_grpo.stage1_ids(self.base, "cron", reward_profile="v4")
         save_json(self.base / "bilayer.json", {"dataset": "cron", "stage": "1", "batch_size": 2, "steps": 2})
         write(trace, [{"stage": 1, "question_ids": ["0", "1"]}, {"stage": 1, "question_ids": ["2", "3"]}])
         used = train_grpo.stage1_ids(self.base, "cron")
@@ -464,12 +492,18 @@ class GrpoBatches(unittest.TestCase):
             self.assertEqual(len(questions), 128)
             return [sample(engine, policy, question) for question in questions]
 
+        def score(ep, *args, reward_profile, **kwargs):
+            self.assertEqual(reward_profile, "v4")
+            return ep
+
         with patch.object(train_grpo, "rollout_batch", new=sample_batch), \
-                patch.object(train_grpo, "score", new=lambda ep, *a, **kw: ep):
-            self.cli(output, "--steps", "5", "--batch_size", "16", "--save-every", "2")
+                patch.object(train_grpo, "score", new=score):
+            opts = ("--steps", "5", "--reward-profile", "v4")
+            run = self.cli(output, *opts, "--batch_size", "16", "--save-every", "2")
             self.assertEqual(len(samples), 5 * 16 * 8)
             self.assertEqual(len(set(samples)), 5 * 16)
             rows = [json.loads(line) for line in (output / "training.jsonl").read_text().splitlines()]
+            self.assertEqual({(r["dataset"], r["reward_profile"]) for r in rows}, {("cron", "v4")})
             self.assertEqual([r["stage"] for r in rows], [1, 1, 2, 2, 2])
             self.assertEqual([r["updated"] for r in rows], [True, True, False, True, True])
             self.assertEqual([r["active_questions"] for r in rows], [1, 1, 0, 1, 1])
@@ -481,6 +515,8 @@ class GrpoBatches(unittest.TestCase):
             self.assertEqual({p.name for p in output.glob("step-*")}, {"step-2", "step-4"})
             for path, steps, updates in ((output / "step-2", 2, 2), (output / "step-4", 4, 3), (output, 5, 4)):
                 info = json.loads((path / "bilayer.json").read_text())
+                self.assertEqual((info["dataset"], info["reward_profile"]), ("cron", "v4"))
+                self.assertEqual(info["schedule_sha256"], run["schedule_sha256"])
                 self.assertEqual((info["steps"], info["updated_steps"], info["batch_size"]), (steps, updates, 16))
                 self.assertEqual((info["total_questions"], info["total_rollouts"]), (steps*16, steps*128))
                 self.assertEqual(len((path / "training.jsonl").read_text().splitlines()), steps)
@@ -488,15 +524,19 @@ class GrpoBatches(unittest.TestCase):
                 self.assertEqual(AutoTokenizer.from_pretrained(path).get_vocab(), tok.get_vocab())
                 self.assertTrue(LlamaForCausalLM.from_pretrained(path).config.use_cache)
             step2 = output / "step-2"
-            self.assertEqual(len(train_grpo.stage1_ids(step2, "cron")), 32)
+            self.assertEqual(len(train_grpo.stage1_ids(step2, "cron", reward_profile="v4")), 32)
+            with self.assertRaisesRegex(ValueError, "reward_profile"):
+                train_grpo.stage1_ids(step2, "cron", reward_profile="v5")
             initial = LlamaForCausalLM.from_pretrained(self.base)
             trained = LlamaForCausalLM.from_pretrained(output)
             self.assertFalse(torch.equal(initial.lm_head.weight, trained.lm_head.weight))
+            with self.assertRaisesRegex(ValueError, "reward_profile"):
+                self.cli(resumed, "--steps", "5", "--resume-from", str(step2), "--check-data")
             with self.assertRaisesRegex(ValueError, "seed"):
-                self.cli(resumed, "--steps", "5", "--resume-from", str(step2), "--seed", "10", "--check-data")
+                self.cli(resumed, *opts, "--resume-from", str(step2), "--seed", "10", "--check-data")
             sample_order = list(samples)
             del samples[2*128:]
-            summary = self.cli(resumed, "--steps", "5", "--resume-from", str(step2), "--save-every", "0")
+            summary = self.cli(resumed, *opts, "--resume-from", str(step2), "--save-every", "0")
             self.assertEqual(summary["completed_steps"], 2)
             self.assertEqual(sample_order, samples)
             self.assertFalse(list(resumed.glob("step-*")))
@@ -504,3 +544,8 @@ class GrpoBatches(unittest.TestCase):
             self.assertEqual(resumed_log[:2], rows[:2])
             self.assertEqual([r["question_ids"] for r in resumed_log], [r["question_ids"] for r in rows])
             self.assertTrue(json.loads((resumed / "bilayer.json").read_text())["optimizer_reinitialized"])
+            write(step2 / "training.jsonl", [rows[0], dict(rows[1], reward_profile="v5")])
+            with self.assertRaisesRegex(ValueError, "reward_profile"):
+                self.cli(resumed, *opts, "--resume-from", str(step2), "--check-data")
+            with self.assertRaisesRegex(ValueError, "reward_profile"):
+                train_grpo.stage1_ids(step2, "cron", reward_profile="v4")
